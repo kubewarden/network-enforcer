@@ -18,6 +18,7 @@ package main
 
 import (
 	"flag"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -133,6 +134,16 @@ func TestNewProviderCertSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunRejectsInvalidAgentReceiveSize(t *testing.T) {
+	t.Parallel()
+
+	conf := &config{
+		provider: providerConfig{name: "istio"},
+		agent:    agentConfig{namespace: "test", maxRecvMsgSize: 0},
+	}
+	require.EqualError(t, run(slog.Default(), conf), "--agent-grpc-max-recv-msg-size must be positive")
 }
 
 func TestResolveAgentNamespace(t *testing.T) {
