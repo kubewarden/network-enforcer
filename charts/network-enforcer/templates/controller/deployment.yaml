@@ -48,11 +48,12 @@ spec:
         {{- end }}
         {{- end }}
         - --wnp-status-reconciler-update-interval={{ $w.wnpStatusUpdateInterval }}
-        {{- with .Values.learning.namespaceSelector }}
-        {{- if not (or .matchLabels .matchExpressions) }}
+        {{- if ne .Values.learning.namespaceSelector nil }}
+        {{- $sel := .Values.learning.namespaceSelector }}
+        {{- if not (or $sel.matchLabels $sel.matchExpressions) }}
         {{- fail "learning.namespaceSelector must not be empty: set it to null to disable learning" }}
         {{- end }}
-        - --learning-namespace-selector={{ . | toJson }}
+        - --learning-namespace-selector={{ $sel | toJson }}
         {{- end }}
         command:
         - /controller
