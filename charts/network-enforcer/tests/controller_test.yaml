@@ -130,6 +130,16 @@ tests:
       - failedTemplate:
           errorPattern: "learning.namespaceSelector must not be empty"
 
+  - it: "should fail when the override leaves an empty learning namespace selector"
+    set:
+      learning:
+        # null removes the default expression, and the selector becomes {}.
+        namespaceSelector:
+          matchExpressions: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "learning.namespaceSelector must not be empty"
+
   - it: "uses default flow debug settings"
     set:
       controller:
