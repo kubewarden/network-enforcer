@@ -52,4 +52,4 @@ annotations:
     - name: controller
       image: ghcr.io/kubewarden/network-enforcer/controller:v0.4.0
     - name: ztunnel-log-reader
-      image: ghcr.io/kubewarden/network-enforcer/agent:v0.4.0
+      image: ghcr.io/kubewarden/network-enforcer/agent:v0.5.0
