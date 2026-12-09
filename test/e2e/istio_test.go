@@ -24,7 +24,7 @@ const ambientNamespaceLabel = "istio.io/dataplane-mode"
 
 // Istio ambient mesh install (official Istio Helm charts).
 const (
-	istioRepoURL       = "https://istio-release.storage.googleapis.com/charts"
+	istioRepoURL       = "https://blob.istio.io/istio-release/charts"
 	istioRepoLocalName = defaultNamespacePref + "-istio"
 	istioNamespace     = "istio-system"
 	istioChartVersion  = "1.30.3"

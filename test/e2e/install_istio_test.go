@@ -82,6 +82,9 @@ func installIstioMesh() env.Func {
 				helm.WithArgs("--create-namespace"),
 				helm.WithWait(),
 				helm.WithTimeout(defaultHelmTimeout.String()),
+				// registry.istio.io no longer serves anonymous pulls; use the
+				// Docker Hub mirror of the same release images.
+				helm.WithArgs("--set", "global.hub=docker.io/istio"),
 			}
 			for _, arg := range c.args {
 				opts = append(opts, helm.WithArgs(arg))
