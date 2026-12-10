@@ -337,7 +337,7 @@ negative, so the sign bit is never set in practice. + |  |
 | *`occurrences`* __integer__ | Occurrences counts how many observations were merged into this record, +
 including ones with an older Timestamp. Like ViolationCount it counts +
 scraper events, not unique sessions, but per record rather than per +
-policy. Records persisted before this field existed read as 1. + | 1 | Optional +
+policy. + | 1 | Optional +
 
 | *`firstObservedTimestamp`* __link:https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta[$$Time$$]__ | FirstObservedTimestamp is the event timestamp of the observation that +
 created this record. It is never lowered by out-of-order observations, +

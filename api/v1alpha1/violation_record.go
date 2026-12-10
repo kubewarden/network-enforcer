@@ -115,7 +115,7 @@ type ViolationRecord struct {
 	// Occurrences counts how many observations were merged into this record,
 	// including ones with an older Timestamp. Like ViolationCount it counts
 	// scraper events, not unique sessions, but per record rather than per
-	// policy. Records persisted before this field existed read as 1.
+	// policy.
 	// +kubebuilder:default=1
 	// +optional
 	Occurrences int64 `json:"occurrences,omitempty"`
