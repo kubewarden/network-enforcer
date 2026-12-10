@@ -21,7 +21,7 @@ import (
 func TestAttributionMetricsExposedOnMetricsEndpoint(t *testing.T) {
 	t.Parallel()
 
-	sync, err := NewWorkloadNetworkPolicyStatusSync(nil, &WorkloadNetworkPolicyStatusSyncConfig{
+	sync, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, &WorkloadNetworkPolicyStatusSyncConfig{
 		UpdateInterval:    time.Hour,
 		MetricsRegisterer: metrics.Registry,
 	})

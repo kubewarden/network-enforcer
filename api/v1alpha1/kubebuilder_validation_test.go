@@ -3,7 +3,9 @@ package v1alpha1
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -424,4 +426,57 @@ func exampleTarget(direction networkingv1.PolicyType) WorkloadTargetingSpec {
 		},
 		Direction: direction,
 	}
+}
+
+func TestViolationRecordOccurrencesDefault(t *testing.T) {
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "network-enforcer", "templates", "crd")},
+		ErrorIfCRDPathMissing: true,
+	}
+
+	cfg, err := testEnv.Start()
+	require.NoError(t, err, "cannot start envtest")
+	defer func() {
+		require.NoError(t, testEnv.Stop())
+	}()
+
+	require.NoError(t, AddToScheme(scheme.Scheme))
+
+	k8sClient, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+	require.NoError(t, err, "cannot create k8s client")
+
+	wnp := &WorkloadNetworkPolicy{
+		Name: "legacy-record", Namespace: "default",
+		Spec: WorkloadNetworkPolicySpec{
+			Mode: WorkloadNetworkPolicyModeMonitor,
+			PolicyBackendSpec: PolicyBackendSpec{
+				Backend: PolicyBackendKubernetes,
+				Kubernetes: &networkingv1.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": "example"},
+					},
+					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+				},
+			},
+			WorkloadTargetingSpec: exampleTarget(networkingv1.PolicyTypeIngress),
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), wnp))
+
+	wnp.Status.Violations = []ViolationRecord{{
+		Timestamp: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		Protocol:  corev1.ProtocolTCP,
+		DstPort:   80,
+		Action:    WorkloadNetworkPolicyModeProtect,
+		ID:        0,
+	}}
+	require.NoError(t, k8sClient.Status().Update(t.Context(), wnp))
+
+	var stored WorkloadNetworkPolicy
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(wnp), &stored))
+	require.Len(t, stored.Status.Violations, 1)
+	require.Equal(t, int64(1), stored.Status.Violations[0].Occurrences,
+		"the CRD default supplies one occurrence for a record written before the field existed")
+	require.True(t, stored.Status.Violations[0].FirstObservedTimestamp.IsZero(),
+		"a legacy record's first-seen time stays unknown")
 }

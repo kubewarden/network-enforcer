@@ -11,7 +11,9 @@ import (
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -509,6 +511,11 @@ func TestProcessWorkloadNetworkPolicy_TwoPhasePatch(t *testing.T) {
 	require.Equal(t, int64(1), updatedWNP.Status.ViolationCount)
 	require.Equal(t, int64(0), updatedWNP.Status.ActiveViolationCount) // acknowledged
 
+	require.Len(t, updatedWNP.Status.AcknowledgedViolations, 1)
+	archived := updatedWNP.Status.AcknowledgedViolations[0].Violation
+	require.Equal(t, int64(1), archived.Occurrences)
+	require.Equal(t, violations[0].Timestamp.Unix(), archived.FirstObservedTimestamp.Unix())
+
 	// The acknowledge annotation should have been consumed.
 	_, exists := updatedWNP.Annotations[securityv1alpha1.ViolationAcknowledgePrefix+"0"]
 	require.False(t, exists, "acknowledge annotation should be removed")
@@ -582,7 +589,7 @@ func TestSyncCountsUnattributedWhenNoWNPs(t *testing.T) {
 func TestNewWorkloadNetworkPolicyStatusSync(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewWorkloadNetworkPolicyStatusSync(nil, &WorkloadNetworkPolicyStatusSyncConfig{
+	_, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, &WorkloadNetworkPolicyStatusSyncConfig{
 		UpdateInterval: 0,
 	})
 	require.Error(t, err)
@@ -725,6 +732,241 @@ func TestTwoPhasePatchConflict(t *testing.T) {
 		&updatedWNP,
 	))
 	require.Equal(t, "original-value", updatedWNP.Annotations["existing.io/key"])
-	// Status should also be updated.
 	require.Equal(t, int64(1), updatedWNP.Status.ActiveViolationCount)
+	require.Len(t, updatedWNP.Status.Violations, 1)
+	require.Equal(t, int64(1), updatedWNP.Status.Violations[0].Occurrences)
+	require.Equal(t, violations[0].Timestamp.Unix(), updatedWNP.Status.Violations[0].FirstObservedTimestamp.Unix())
+}
+
+func persistedViolation(
+	id int64,
+	dest string,
+	ts time.Time,
+	occurrences int64,
+) securityv1alpha1.ViolationRecord {
+	return securityv1alpha1.ViolationRecord{
+		ID:          id,
+		Occurrences: occurrences,
+		Timestamp:   metav1.NewTime(ts),
+		Source: securityv1alpha1.WorkloadRef{
+			Namespace: "src-ns", OwnerKind: "Deployment", OwnerName: "app",
+		},
+		Dest: securityv1alpha1.WorkloadRef{
+			Namespace: "dst-ns", OwnerKind: "Service", OwnerName: dest,
+		},
+		Protocol:               corev1.ProtocolTCP,
+		DstPort:                80,
+		Action:                 "protect",
+		DenyingPolicyNamespace: "ns1",
+		DenyingPolicyName:      "policy-1",
+		FirstObservedTimestamp: metav1.NewTime(ts),
+	}
+}
+
+func observationOf(record securityv1alpha1.ViolationRecord) securityv1alpha1.ViolationRecord {
+	return securityv1alpha1.ViolationRecord{ViolationInfo: record.ViolationInfo}
+}
+
+type statusPatchRecorder struct {
+	client.Client
+
+	conflicts       int
+	statusPatches   int
+	concurrentWrite func(ctx context.Context, obj client.Object)
+}
+
+func (c *statusPatchRecorder) Status() client.StatusWriter {
+	return &recordingStatusWriter{parent: c, inner: c.Client.Status()}
+}
+
+type recordingStatusWriter struct {
+	client.StatusWriter
+
+	parent *statusPatchRecorder
+	inner  client.StatusWriter
+}
+
+func (w *recordingStatusWriter) Patch(
+	ctx context.Context,
+	obj client.Object,
+	patch client.Patch,
+	opts ...client.SubResourcePatchOption,
+) error {
+	w.parent.statusPatches++
+	if w.parent.conflicts > 0 {
+		w.parent.conflicts--
+		if w.parent.concurrentWrite != nil {
+			w.parent.concurrentWrite(ctx, obj)
+		}
+		return apierrors.NewConflict(
+			schema.GroupResource{
+				Group:    securityv1alpha1.GroupVersion.Group,
+				Resource: "workloadnetworkpolicies",
+			},
+			obj.GetName(),
+			errors.New("simulated concurrent status write"),
+		)
+	}
+	return w.inner.Patch(ctx, obj, patch, opts...)
+}
+
+func TestProcessWorkloadNetworkPolicyKeepsConcurrentRecords(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	a := persistedViolation(0, "svc-a", ts, 2)
+	b := persistedViolation(1, "svc-b", ts.Add(-time.Minute), 1)
+
+	wnp := newTestWNP("policy-1", "ns1")
+	wnp.Status = securityv1alpha1.WorkloadNetworkPolicyStatus{
+		Violations:           []securityv1alpha1.ViolationRecord{a, b},
+		ViolationCount:       3,
+		ActiveViolationCount: 2,
+	}
+
+	s := newTestScheme()
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&securityv1alpha1.WorkloadNetworkPolicy{}).
+		WithObjects(wnp).
+		Build()
+
+	stale := wnp.DeepCopy()
+	stale.Status = securityv1alpha1.WorkloadNetworkPolicyStatus{
+		Violations:           []securityv1alpha1.ViolationRecord{persistedViolation(0, "svc-a", ts, 1)},
+		ViolationCount:       1,
+		ActiveViolationCount: 1,
+	}
+
+	sync := newTestWorkloadNetworkStatusSync(fakeClient)
+	require.NoError(t, sync.processWorkloadNetworkPolicy(
+		t.Context(), stale, []securityv1alpha1.ViolationRecord{observationOf(a)}))
+
+	var updated securityv1alpha1.WorkloadNetworkPolicy
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: "ns1", Name: "policy-1"}, &updated))
+
+	require.Equal(t, int64(4), updated.Status.ViolationCount, "the batch counts once on top of the persisted total")
+	require.Equal(t, int64(2), updated.Status.ActiveViolationCount)
+	require.Len(t, updated.Status.Violations, 2, "record B from the newer write must be retained")
+	require.Equal(t, "svc-a", updated.Status.Violations[0].Dest.OwnerName)
+	require.Equal(t, int64(3), updated.Status.Violations[0].Occurrences,
+		"A is counted once on top of its persisted occurrences, not once per snapshot")
+	require.Equal(t, "svc-b", updated.Status.Violations[1].Dest.OwnerName)
+	require.Equal(t, int64(1), updated.Status.Violations[1].Occurrences)
+	require.Equal(t, 0, sync.getOtelLogger().Count(), "no acknowledgment means no OTLP log")
+}
+
+func TestProcessWorkloadNetworkPolicyRetriesConflictFromAPIRead(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	a := persistedViolation(0, "svc-a", ts, 1)
+	b := persistedViolation(1, "svc-b", ts.Add(-time.Minute), 1)
+
+	wnp := newTestWNP("policy-1", "ns1")
+	wnp.Status = securityv1alpha1.WorkloadNetworkPolicyStatus{
+		Violations:           []securityv1alpha1.ViolationRecord{a},
+		ViolationCount:       1,
+		ActiveViolationCount: 1,
+	}
+
+	s := newTestScheme()
+	inner := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&securityv1alpha1.WorkloadNetworkPolicy{}).
+		WithObjects(wnp).
+		Build()
+
+	recorder := &statusPatchRecorder{
+		Client:    inner,
+		conflicts: 1,
+		concurrentWrite: func(ctx context.Context, obj client.Object) {
+			var current securityv1alpha1.WorkloadNetworkPolicy
+			require.NoError(t, inner.Get(ctx, client.ObjectKeyFromObject(obj), &current))
+			current.Status.Violations = append(current.Status.Violations, b)
+			current.Status.ViolationCount++
+			current.Status.ActiveViolationCount = int64(len(current.Status.Violations))
+			require.NoError(t, inner.Status().Update(ctx, &current))
+		},
+	}
+
+	sync := newTestWorkloadNetworkStatusSync(recorder)
+	sync.APIReader = inner
+
+	require.NoError(t, sync.processWorkloadNetworkPolicy(
+		t.Context(), wnp.DeepCopy(), []securityv1alpha1.ViolationRecord{observationOf(a)}))
+	require.Equal(t, 2, recorder.statusPatches, "one conflicted attempt plus one successful retry")
+
+	var updated securityv1alpha1.WorkloadNetworkPolicy
+	require.NoError(t, inner.Get(t.Context(), types.NamespacedName{Namespace: "ns1", Name: "policy-1"}, &updated))
+
+	require.Equal(t, int64(3), updated.Status.ViolationCount)
+	require.Len(t, updated.Status.Violations, 2, "the concurrent record B must be retained")
+	require.Equal(t, "svc-a", updated.Status.Violations[0].Dest.OwnerName)
+	require.Equal(t, int64(2), updated.Status.Violations[0].Occurrences,
+		"the retried batch counted A once, not once per attempt")
+	require.Equal(t, "svc-b", updated.Status.Violations[1].Dest.OwnerName)
+}
+
+func TestProcessWorkloadNetworkPolicySkipsRecreatedPolicy(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	a := persistedViolation(0, "svc-a", ts, 1)
+
+	wnp := newTestWNP("policy-1", "ns1")
+	wnp.UID = "recreated-uid"
+	wnp.Status = securityv1alpha1.WorkloadNetworkPolicyStatus{
+		ViolationCount:       1,
+		ActiveViolationCount: 1,
+		Violations:           []securityv1alpha1.ViolationRecord{a},
+	}
+
+	s := newTestScheme()
+	inner := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&securityv1alpha1.WorkloadNetworkPolicy{}).
+		WithObjects(wnp).
+		Build()
+
+	recorder := &statusPatchRecorder{Client: inner}
+	sync := newTestWorkloadNetworkStatusSync(recorder)
+
+	stale := wnp.DeepCopy()
+	stale.UID = "deleted-uid"
+	require.NoError(t, sync.processWorkloadNetworkPolicy(
+		t.Context(), stale, []securityv1alpha1.ViolationRecord{observationOf(a)}))
+
+	require.Equal(t, 0, recorder.statusPatches, "observations for the previous object must not be applied")
+	var updated securityv1alpha1.WorkloadNetworkPolicy
+	require.NoError(t, inner.Get(t.Context(), types.NamespacedName{Namespace: "ns1", Name: "policy-1"}, &updated))
+	require.Equal(t, int64(1), updated.Status.ViolationCount)
+	require.Equal(t, int64(1), updated.Status.Violations[0].Occurrences)
+}
+
+func TestProcessWorkloadNetworkPolicyIdleCycleDoesNotWrite(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	a := persistedViolation(0, "svc-a", ts, 1)
+
+	wnp := newTestWNP("policy-1", "ns1")
+	wnp.Status = securityv1alpha1.WorkloadNetworkPolicyStatus{
+		ViolationCount:       1,
+		ActiveViolationCount: 1,
+		Violations:           []securityv1alpha1.ViolationRecord{a},
+	}
+
+	s := newTestScheme()
+	inner := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&securityv1alpha1.WorkloadNetworkPolicy{}).
+		WithObjects(wnp).
+		Build()
+
+	recorder := &statusPatchRecorder{Client: inner}
+	sync := newTestWorkloadNetworkStatusSync(recorder)
+	require.NoError(t, sync.processWorkloadNetworkPolicy(t.Context(), wnp.DeepCopy(), nil))
+	require.Equal(t, 0, recorder.statusPatches, "an idle periodic sync must not write status")
+	require.Equal(t, 0, sync.getOtelLogger().Count())
 }
