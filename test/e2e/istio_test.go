@@ -78,6 +78,7 @@ func TestIstioFlow(t *testing.T) {
 		Assess("Check the protect AuthorizationPolicy", checkIstioAuthorizationPolicy(v1alpha1.WorkloadNetworkPolicyModeProtect)).
 		Assess("Matching traffic is still allowed in protect mode", matchingTrafficAllowed).
 		Assess("Violating traffic is blocked in protect mode", violatingTrafficBlocked).
+		Assess("Blocked traffic from outside the mesh names its source", outsideMeshTrafficRecorded).
 		Teardown(teardownSimpleAppWorkload).
 		Teardown(teardownTestNamespace).
 		Feature()
@@ -110,7 +111,7 @@ func assessIstioProposalGenerated(ctx context.Context, t *testing.T, _ *envconf.
 						{
 							From: []v1alpha1.IstioFrom{
 								{Source: v1alpha1.IstioSource{
-									Principals: []string{istioPrincipal(namespace, simpleAppClientServiceAccount)},
+									Principals: []string{istioPrincipal(namespace)},
 								}},
 							},
 							To: []v1alpha1.IstioTo{
@@ -159,6 +160,6 @@ func assessIstioProposalGenerated(ctx context.Context, t *testing.T, _ *envconf.
 
 // istioPrincipal returns the SPIFFE principal (without the spiffe:// prefix)
 // Istio uses to identify a workload in the given namespace and service account.
-func istioPrincipal(namespace, serviceAccount string) string {
-	return fmt.Sprintf("cluster.local/ns/%s/sa/%s", namespace, serviceAccount)
+func istioPrincipal(namespace string) string {
+	return fmt.Sprintf("cluster.local/ns/%s/sa/%s", namespace, simpleAppClientServiceAccount)
 }

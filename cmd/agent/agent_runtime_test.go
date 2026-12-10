@@ -66,6 +66,14 @@ func appendAgentLine(t *testing.T, path, body string) {
 	require.NoError(t, file.Close())
 }
 
+// rejectedLine returns a protect access line. The parser reads the policy name
+// from the explicit-deny error.
+func rejectedLine(policy string) string {
+	return `{"message":"connection complete","direction":"inbound",` +
+		`"error":"connection closed due to policy rejection: explicitly denied by: ` + policy + `",` +
+		`"dst.workload":"pod","dst.namespace":"ns"}`
+}
+
 func waitForAgentInput(t *testing.T, path string, buffer *agentbuffer.Buffer) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -83,7 +91,7 @@ func TestRunAgentTailsOnlyNewLinesWithoutPersistentState(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "0.log")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	appendAgentLine(t, path, `{"message":"deny policy match","policy":"history"}`)
+	appendAgentLine(t, path, rejectedLine("history"))
 	cfg := tailer.Config{
 		Include: []string{filepath.Join(root, "*.log")}, PollInterval: 15 * time.Millisecond,
 		StatePath: filepath.Join(root, "unused-checkpoint.json"), StartAt: "beginning",
@@ -95,7 +103,7 @@ func TestRunAgentTailsOnlyNewLinesWithoutPersistentState(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty.GetEvents(), "existing log history must not be replayed")
 
-	appendAgentLine(t, path, `{"message":"deny policy match","policy":"new","proxy":{"wl":"ns/pod"}}`)
+	appendAgentLine(t, path, rejectedLine("new"))
 	require.Eventually(t, func() bool {
 		status, statusErr := buffer.GetStatus(t.Context(), nil)
 		return statusErr == nil && status.GetBufferedEvents() == 1
@@ -149,7 +157,7 @@ func TestRunAgentServesBufferedEventsOverGRPC(t *testing.T) {
 	})
 
 	waitForAgentInput(t, path, buffer)
-	appendAgentLine(t, path, `{"message":"deny policy match","policy":"new","proxy":{"wl":"ns/pod"}}`)
+	appendAgentLine(t, path, rejectedLine("new"))
 	require.Eventually(t, func() bool {
 		status, statusErr := buffer.GetStatus(t.Context(), nil)
 		return statusErr == nil && status.GetBufferedEvents() == 1

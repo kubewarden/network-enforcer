@@ -18,8 +18,9 @@ import (
 
 func policyLine(policy string) []byte {
 	return []byte(fmt.Sprintf(
-		`2000-01-01T00:00:00Z stdout F {"message":"deny policy match","policy":%q,"proxy":{"wl":"ns/pod"},"inbound":{"peer":"10.0.0.1:1234"}}`,
-		policy,
+		`2000-01-01T00:00:00Z stdout F {"message":"connection complete","direction":"inbound","error":%q,`+
+			`"src.addr":"10.0.0.1:1234","dst.workload":"pod","dst.namespace":"ns"}`,
+		"connection closed due to policy rejection: explicitly denied by: "+policy,
 	))
 }
 
@@ -183,34 +184,53 @@ func TestParserPreservesOptionalFieldsAndTimestamp(t *testing.T) {
 	require.Equal(t, hugePort, event.GetLearn().GetDestinationPort())
 }
 
-func TestParserPolicyModes(t *testing.T) {
-	for message, mode := range map[string]agentv1.PolicyMode{
-		"deny policy match":                agentv1.PolicyMode_POLICY_MODE_PROTECT,
-		"no allow policies matched":        agentv1.PolicyMode_POLICY_MODE_PROTECT,
-		"dry-run: deny policy match":       agentv1.PolicyMode_POLICY_MODE_MONITOR,
-		"dry-run: no allow policies match": agentv1.PolicyMode_POLICY_MODE_MONITOR,
-	} {
+func TestParserMonitorEvents(t *testing.T) {
+	for _, message := range []string{"dry-run: deny policy match", "dry-run: no allow policies match"} {
 		t.Run(message, func(t *testing.T) {
-			line := strings.Replace(string(policyLine("ns/deny")), "deny policy match", message, 1)
+			line := fmt.Sprintf(`2000-01-01T00:00:00Z stdout F {"message":%q,"policy":"ns/deny",`+
+				`"proxy":{"wl":"ns/pod"},"inbound":{"peer":"10.0.0.1:1234"}}`, message)
 			event, classified := parseLine([]byte(line))
 			require.True(t, classified)
 			policy := event.GetPolicy()
-			require.Equal(t, mode, policy.GetMode())
+			require.Equal(t, agentv1.PolicyMode_POLICY_MODE_MONITOR, policy.GetMode())
 			require.Equal(t, message, policy.GetMessage())
 			require.Equal(t, "ns/deny", policy.GetPolicy())
 			require.Equal(t, "ns/pod", policy.GetDestinationNamespacedName())
 			require.Equal(t, "10.0.0.1:1234", policy.GetSourceAddress())
+			require.Nil(t, policy.SourceIdentity, "dry-run lines report no identity")
+		})
+	}
+}
+
+func TestParserProtectEvents(t *testing.T) {
+	rejected := strings.TrimSuffix(string(policyLine("ns/deny")), "}")
+	for name, tc := range map[string]struct{ fields, identity string }{
+		"meshed":       {fields: `,"src.identity":"spiffe://source"}`, identity: "spiffe://source"},
+		"outside mesh": {fields: `}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			event, classified := parseLine([]byte(rejected + tc.fields))
+			require.True(t, classified)
+			policy := event.GetPolicy()
+			require.Equal(t, agentv1.PolicyMode_POLICY_MODE_PROTECT, policy.GetMode())
+			require.Equal(t, "ns/deny", policy.GetPolicy())
+			require.Equal(t, "ns/pod", policy.GetDestinationNamespacedName())
+			require.Equal(t, "10.0.0.1:1234", policy.GetSourceAddress())
+			require.NotNil(t, policy.SourceIdentity, "protect events must report the identity, even when empty")
+			require.Equal(t, tc.identity, policy.GetSourceIdentity())
 		})
 	}
 }
 
 func TestParserRejectedRecordsStillCountReceived(t *testing.T) {
 	buffer := New()
+	valid := string(policyLine("ns/deny"))
+	open := strings.TrimSuffix(valid, "}")
 	lines := []string{
-		`2026-11-02T00:00:00Z stdout F {"message":"deny policy match","policy":123}`,
-		`2026-11-02T00:00:00Z stdout F {"message":"deny policy match","proxy":false}`,
-		`2026-11-02T00:00:00Z stdin F {"message":"deny policy match"}`,
-		`{"message":"deny policy match"}`,
+		open + `,"policy":123}`,
+		open + `,"proxy":false}`,
+		strings.Replace(valid, " stdout ", " stdin ", 1),
+		strings.TrimPrefix(valid, "2000-01-01T00:00:00Z stdout F "),
 		`2026-11-02T00:00:00Z stdout F {invalid json}`,
 		`2026-11-02T00:00:00Z stdout F {"message":"ordinary ignored message"}`,
 	}

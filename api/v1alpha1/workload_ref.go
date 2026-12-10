@@ -83,13 +83,13 @@ func spiffeIdentity(namespace, serviceAccount string) string {
 	// canonical, prefix-free principal form consumed by istioRuleAllowsSource is
 	// `<trustDomain>/ns/<namespace>/sa/<serviceAccount>`.
 	//
-	// LIMITATION: this is fixed to the Istio default. The protect/monitor events
-	// carry only the peer address (not src.identity), so the identity is
-	// reconstructed here rather than reported. In a mesh configured with a custom
-	// trust domain, the reconstructed identity will not equal the learned rule
-	// principals, so these violations will not be cleared by istioRuleAllowsSource.
-	// Making this configurable (or plumbing the real src.identity through the
-	// protect/monitor OTLP events) is left for follow-up.
+	// LIMITATION: this is fixed to the Istio default. The monitor events carry
+	// only the peer address (not src.identity), so the identity is reconstructed
+	// here rather than reported. In a mesh configured with a custom trust domain,
+	// the reconstructed identity will not equal the learned rule principals,
+	// so these violations will not be cleared by istioRuleAllowsSource.
+	// Protect events report src.identity, and the Istio scraper uses that value
+	// instead of this one.
 	const istioTrustDomain = "cluster.local"
 
 	// defaultServiceAccountName is the service account a pod runs as when none is

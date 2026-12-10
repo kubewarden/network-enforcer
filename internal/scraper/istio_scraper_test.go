@@ -385,7 +385,7 @@ func TestAgentBufferRecordLineToGRPCToIstioScraper(t *testing.T) {
 	lines := []string{
 		`2026-03-05T12:00:00Z stdout F {"message":"connection complete","direction":"inbound","src.identity":"spiffe://cluster.local/ns/default/sa/client","dst.identity":"spiffe://cluster.local/ns/default/sa/server","dst.workload":"` + destination.Name + `","dst.namespace":"default","dst.hbone_addr":"10.0.0.2:8080"}`,
 		`2026-03-05T12:00:01Z stdout F {"message":"dry-run: deny policy match","proxy":{"wl":"default/` + destination.Name + `"},"policy":"default/monitor-policy","inbound":{"peer":"10.0.0.5:4567"}}`,
-		`2026-03-05T12:00:02Z stdout F {"message":"deny policy match","proxy":{"wl":"default/` + destination.Name + `"},"policy":"default/protect-policy","inbound":{"peer":"10.0.0.5:4567"}}`,
+		`2026-03-05T12:00:02Z stdout F {"message":"connection complete","direction":"inbound","error":"connection closed due to policy rejection: explicitly denied by: default/protect-policy","src.addr":"10.0.0.5:4567","src.identity":"spiffe://cluster.local/ns/default/sa/client","dst.identity":"spiffe://cluster.local/ns/default/sa/server","dst.workload":"` + destination.Name + `","dst.namespace":"default","dst.hbone_addr":"10.0.0.2:8080"}`,
 	}
 	for _, line := range lines {
 		buffer.RecordLine([]byte(line))
@@ -429,6 +429,51 @@ func TestAgentBufferRecordLineToGRPCToIstioScraper(t *testing.T) {
 		securityv1alpha1.WorkloadNetworkPolicyModeMonitor,
 	}, []securityv1alpha1.WorkloadNetworkPolicyMode{observations[0].Action, observations[1].Action})
 	require.Len(t, flowBuffer.Drain(), 3)
+}
+
+// Callers outside the mesh must get distinct sources, so that the status keeps
+// one violation record for each caller, and must not get a built identity.
+func TestProtectEventSourceUsesReportedIdentity(t *testing.T) {
+	t.Parallel()
+	caller := func(namespace, ip string) *corev1.Pod {
+		return &corev1.Pod{
+			Name: "caller", Namespace: namespace,
+			Spec:   corev1.PodSpec{ServiceAccountName: "caller-sa"},
+			Status: corev1.PodStatus{PodIP: ip},
+		}
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, istio.PodIPIndexField, istio.IndexPodByIP).
+		WithObjects(caller("outside-a", "10.0.1.1"), caller("outside-b", "10.0.1.2"), caller("meshed", "10.0.1.3")).
+		Build()
+	buffer := ringbuf.New[violation.Observation]()
+	scraper := NewIstioScraper(IstioScraperConfig{
+		Logger: slog.New(slog.DiscardHandler), Enricher: istio.NewEnricher(cl), ViolationBuffer: buffer,
+	})
+	protect := func(address, identity string) *agentv1.Event {
+		return &agentv1.Event{Kind: &agentv1.Event_Policy{Policy: &agentv1.PolicyEvent{
+			Mode: agentv1.PolicyMode_POLICY_MODE_PROTECT, DestinationNamespacedName: "default/server-pod",
+			SourceAddress: address, SourceIdentity: &identity,
+		}}}
+	}
+	scraper.processEvent(context.Background(), protect("10.0.1.1:1111", ""))
+	scraper.processEvent(context.Background(), protect("10.0.1.2:2222", ""))
+	scraper.processEvent(context.Background(), protect("10.0.1.3:3333", "spiffe://example.org/ns/meshed/sa/caller-sa"))
+
+	var sources []securityv1alpha1.WorkloadRef
+	for _, observation := range buffer.Drain() {
+		sources = append(sources, observation.Source)
+	}
+	require.ElementsMatch(t, []securityv1alpha1.WorkloadRef{
+		{Namespace: "outside-a", OwnerKind: securityv1alpha1.WorkloadKindPod, OwnerName: "caller"},
+		{Namespace: "outside-b", OwnerKind: securityv1alpha1.WorkloadKindPod, OwnerName: "caller"},
+		{
+			Namespace: "meshed", OwnerKind: securityv1alpha1.WorkloadKindPod, OwnerName: "caller",
+			Identity: "example.org/ns/meshed/sa/caller-sa",
+		},
+	}, sources)
 }
 
 func TestReconcileAgentPodEligibilityAndEndpointReplacement(t *testing.T) {
