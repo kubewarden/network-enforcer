@@ -12,6 +12,8 @@ import (
 	otellog "go.opentelemetry.io/otel/log"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,7 +27,11 @@ import (
 	"github.com/kubewarden/network-enforcer/internal/workload"
 )
 
-const eventNamePolicyViolationAcknowledged = "policy_violation_acknowledged"
+const (
+	eventNamePolicyViolationAcknowledged = "policy_violation_acknowledged"
+
+	maxStatusPatchAttempts = 3
+)
 
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicies/status,verbs=get;patch;update
 
@@ -35,6 +41,9 @@ const eventNamePolicyViolationAcknowledged = "policy_violation_acknowledged"
 // successful status patch (ordering guard, no duplicate logs on retry).
 type WorkloadNetworkPolicyStatusSync struct {
 	client.Client
+
+	// APIReader bypasses the manager cache; nil falls back to Client.
+	APIReader client.Reader
 
 	updateInterval  time.Duration
 	eventLogger     otellog.Logger
@@ -57,6 +66,7 @@ type WorkloadNetworkPolicyStatusSyncConfig struct {
 
 func NewWorkloadNetworkPolicyStatusSync(
 	c client.Client,
+	apiReader client.Reader,
 	config *WorkloadNetworkPolicyStatusSyncConfig,
 ) (*WorkloadNetworkPolicyStatusSync, error) {
 	if config.UpdateInterval <= 0 {
@@ -73,6 +83,7 @@ func NewWorkloadNetworkPolicyStatusSync(
 
 	return &WorkloadNetworkPolicyStatusSync{
 		Client:          c,
+		APIReader:       apiReader,
 		updateInterval:  config.UpdateInterval,
 		eventLogger:     config.EventLogger,
 		violationBuffer: config.ViolationBuffer,
@@ -194,9 +205,8 @@ func findWNPOwnerRef(
 }
 
 // correlateViolationsToWNPs groups scraped observations by the WNP they are
-// attributed to (see attributeViolation) and materialises the ViolationRecord
-// (without the controller-assigned ID, which mergeScrapedViolations assigns).
-// Unattributed observations are counted and dropped.
+// attributed to (see attributeViolation). Unattributed observations are counted
+// and dropped.
 func (r *WorkloadNetworkPolicyStatusSync) correlateViolationsToWNPs(
 	ctx context.Context,
 	scraped []violation.Observation,
@@ -464,41 +474,99 @@ func (r *WorkloadNetworkPolicyStatusSync) reportedOwningWNP(
 	return nil, false
 }
 
-// processWorkloadNetworkPolicy patches status then annotations using a
-// MergeFrom base. Acknowledged-violation OTLP logs are emitted only after
-// the status patch succeeds (ordering guard — prevents duplicate logs on
-// retry), matching the runtime-enforcer approach.
+// processWorkloadNetworkPolicy re-reads the policy from the API server, merges
+// the observations under an optimistic lock, then patches annotations. A
+// conflict retry reuses the same batch; nothing is replayed after the status
+// patch commits.
 func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	ctx context.Context,
 	wnp *securityv1alpha1.WorkloadNetworkPolicy,
 	violations []securityv1alpha1.ViolationRecord,
 ) error {
 	now := metav1.NewTime(time.Now())
+	key := wnp.NamespacedName()
 
-	patchBase := client.MergeFrom(wnp.DeepCopy())
-	newPolicy := wnp.DeepCopy()
+	var (
+		observed     *securityv1alpha1.WorkloadNetworkPolicy
+		desired      *securityv1alpha1.WorkloadNetworkPolicy
+		acknowledged []securityv1alpha1.AcknowledgedViolationRecord
+	)
 
-	acknowledged := newPolicy.RecomputeStatus(violations, now)
+	for attempt := 1; ; attempt++ {
+		current, found, err := r.readWorkloadNetworkPolicyFromAPI(ctx, key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			r.logger.V(loglevel.VerbosityDebug).Info(
+				"WorkloadNetworkPolicy no longer exists, dropping its observations", "policy", key)
+			return nil
+		}
+		if current.UID != wnp.UID {
+			r.logger.V(loglevel.VerbosityDebug).Info(
+				"WorkloadNetworkPolicy was recreated, dropping observations attributed to the previous object",
+				"policy", key, "listedUID", wnp.UID, "currentUID", current.UID)
+			return nil
+		}
 
-	r.logger.V(loglevel.VerbosityDebug).Info("Updating WorkloadNetworkPolicy status",
-		"policy", wnp.NamespacedName(),
+		candidate := current.DeepCopy()
+		acknowledged = candidate.RecomputeStatus(violations, now)
+
+		if equality.Semantic.DeepEqual(current.Status, candidate.Status) {
+			return nil
+		}
+
+		patchBase := client.MergeFromWithOptions(current.DeepCopy(),
+			client.MergeFromWithOptimisticLock{})
+		err = r.Status().Patch(ctx, candidate.DeepCopy(), patchBase)
+		if err != nil {
+			if !apierrors.IsConflict(err) || attempt == maxStatusPatchAttempts {
+				return fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w", key, err)
+			}
+			r.logger.V(loglevel.VerbosityDebug).Info(
+				"WorkloadNetworkPolicy status changed concurrently, retrying from a fresh read",
+				"policy", key, "attempt", attempt)
+			continue
+		}
+
+		observed = current
+		desired = candidate
+		break
+	}
+
+	r.logger.V(loglevel.VerbosityDebug).Info("Updated WorkloadNetworkPolicy status",
+		"policy", key,
 		"violations", len(violations),
 		"acknowledged", len(acknowledged),
-		"activeCount", newPolicy.Status.ActiveViolationCount)
-
-	if err := r.Status().Patch(ctx, newPolicy.DeepCopy(), patchBase); err != nil {
-		return fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w",
-			wnp.NamespacedName(), err)
-	}
+		"activeCount", desired.Status.ActiveViolationCount)
 
 	r.emitAcknowledgedViolations(ctx, acknowledged)
 
-	if err := r.Patch(ctx, newPolicy.DeepCopy(), patchBase); err != nil {
-		return fmt.Errorf("failed to patch WorkloadNetworkPolicy annotations for %s: %w",
-			wnp.NamespacedName(), err)
+	if err := r.Patch(ctx, desired.DeepCopy(), client.MergeFrom(observed)); err != nil {
+		return fmt.Errorf("failed to patch WorkloadNetworkPolicy annotations for %s: %w", key, err)
 	}
 
 	return nil
+}
+
+func (r *WorkloadNetworkPolicyStatusSync) readWorkloadNetworkPolicyFromAPI(
+	ctx context.Context,
+	key types.NamespacedName,
+) (*securityv1alpha1.WorkloadNetworkPolicy, bool, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+
+	wnp := &securityv1alpha1.WorkloadNetworkPolicy{}
+	if err := reader.Get(ctx, key, wnp); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to read WorkloadNetworkPolicy %s: %w", key, err)
+	}
+
+	return wnp, true, nil
 }
 
 func (r *WorkloadNetworkPolicyStatusSync) emitAcknowledgedViolations(

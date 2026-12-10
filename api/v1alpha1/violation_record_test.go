@@ -47,6 +47,27 @@ func (r ViolationRecord) withTimestamp(ts time.Time) ViolationRecord {
 	return r
 }
 
+func (r ViolationRecord) withOccurrences(n int64) ViolationRecord {
+	r.Occurrences = n
+	return r
+}
+
+func (r ViolationRecord) withFirstObserved(ts time.Time) ViolationRecord {
+	r.FirstObservedTimestamp = metav1.NewTime(ts)
+	return r
+}
+
+func statusWith(records ...ViolationRecord) WorkloadNetworkPolicyStatus {
+	return observedStatus(int64(len(records)), records...)
+}
+
+func observedStatus(violationCount int64, records ...ViolationRecord) WorkloadNetworkPolicyStatus {
+	return WorkloadNetworkPolicyStatus{
+		Violations:     slices.Clone(records),
+		ViolationCount: violationCount,
+	}
+}
+
 // withDstPort returns a copy with a different destination port.
 func (r ViolationRecord) withDstPort(port int32) ViolationRecord {
 	r.DstPort = port
@@ -123,12 +144,8 @@ func TestViolationRecordKey(t *testing.T) {
 func TestMergeScrapedViolations(t *testing.T) {
 	baseTS := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 
-	baseViolation := mkViolation().withTimestamp(baseTS.Time)
-
-	baseStatus := WorkloadNetworkPolicyStatus{
-		Violations:     []ViolationRecord{baseViolation},
-		ViolationCount: 1,
-	}
+	baseObservation := mkViolation().withTimestamp(baseTS.Time)
+	persisted := baseObservation.withID(0).withOccurrences(1).withFirstObserved(baseTS.Time)
 
 	tests := []struct {
 		name           string
@@ -139,66 +156,132 @@ func TestMergeScrapedViolations(t *testing.T) {
 		{
 			name:           "no_scraped_violations",
 			scraped:        nil,
-			initialStatus:  baseStatus,
-			expectedStatus: baseStatus,
+			initialStatus:  statusWith(persisted),
+			expectedStatus: statusWith(persisted),
+		},
+		{
+			name:           "first_insert_sets_occurrences_and_first_seen",
+			scraped:        []ViolationRecord{baseObservation},
+			initialStatus:  WorkloadNetworkPolicyStatus{},
+			expectedStatus: statusWith(persisted),
+		},
+		{
+			name: "repeated_key_in_one_batch",
+			scraped: []ViolationRecord{
+				baseObservation,
+				baseObservation.withTimestamp(baseTS.Time.Add(time.Minute)),
+				baseObservation.withTimestamp(baseTS.Time.Add(2 * time.Minute)),
+			},
+			initialStatus: WorkloadNetworkPolicyStatus{},
+			expectedStatus: observedStatus(3,
+				baseObservation.withID(0).withOccurrences(3).
+					withTimestamp(baseTS.Time.Add(2*time.Minute)).
+					withFirstObserved(baseTS.Time),
+			),
+		},
+		{
+			name: "newer_before_older_in_one_batch",
+			scraped: []ViolationRecord{
+				baseObservation.withTimestamp(baseTS.Time.Add(10 * time.Minute)),
+				baseObservation.withTimestamp(baseTS.Time.Add(5 * time.Minute)),
+			},
+			initialStatus: WorkloadNetworkPolicyStatus{},
+			expectedStatus: observedStatus(2,
+				baseObservation.withID(0).withOccurrences(2).
+					withTimestamp(baseTS.Time.Add(10*time.Minute)).
+					withFirstObserved(baseTS.Time.Add(10*time.Minute)),
+			),
+		},
+		{
+			name: "equal_and_older_timestamps_still_counted",
+			scraped: []ViolationRecord{
+				baseObservation.withTimestamp(baseTS.Time.Add(time.Hour)),
+				baseObservation,
+			},
+			initialStatus: statusWith(
+				persisted.withTimestamp(baseTS.Time.Add(time.Hour)),
+			),
+			expectedStatus: observedStatus(3,
+				persisted.withTimestamp(baseTS.Time.Add(time.Hour)).withOccurrences(3),
+			),
+		},
+		{
+			name: "distinct_keys_counted_independently",
+			scraped: []ViolationRecord{
+				baseObservation,
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
+					withTimestamp(baseTS.Time.Add(2 * time.Minute)),
+				baseObservation.withTimestamp(baseTS.Time.Add(time.Minute)),
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
+					withTimestamp(baseTS.Time.Add(2 * time.Minute)),
+			},
+			initialStatus: WorkloadNetworkPolicyStatus{},
+			expectedStatus: observedStatus(4,
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
+					withID(1).withOccurrences(2).
+					withTimestamp(baseTS.Time.Add(2*time.Minute)).
+					withFirstObserved(baseTS.Time.Add(2*time.Minute)),
+				baseObservation.withID(0).withOccurrences(2).
+					withTimestamp(baseTS.Time.Add(time.Minute)).
+					withFirstObserved(baseTS.Time),
+			),
 		},
 		{
 			name: "scrape_new_violations",
 			scraped: []ViolationRecord{
-				baseViolation.withDest("ns2", "svc2").withDstPort(443).
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
 					withTimestamp(baseTS.Time.Add(time.Minute)),
-				baseViolation.withDest("ns2", "svc3").withDstPort(8080).
+				baseObservation.withDest("ns2", "svc3").withDstPort(8080).
 					withTimestamp(baseTS.Time.Add(2 * time.Minute)),
 			},
-			initialStatus: baseStatus,
-			expectedStatus: WorkloadNetworkPolicyStatus{
-				Violations: []ViolationRecord{
-					baseViolation.withDest("ns2", "svc3").withDstPort(8080).
-						withID(2).withTimestamp(baseTS.Time.Add(2 * time.Minute)),
-					baseViolation.withDest("ns2", "svc2").withDstPort(443).
-						withID(1).withTimestamp(baseTS.Time.Add(time.Minute)),
-					baseViolation.withDest("ns2", "svc").withDstPort(80).
-						withID(0),
-				},
-				ViolationCount: 3,
-			},
+			initialStatus: statusWith(persisted),
+			expectedStatus: statusWith(
+				baseObservation.withDest("ns2", "svc3").withDstPort(8080).
+					withID(2).withOccurrences(1).
+					withTimestamp(baseTS.Time.Add(2*time.Minute)).
+					withFirstObserved(baseTS.Time.Add(2*time.Minute)),
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
+					withID(1).withOccurrences(1).
+					withTimestamp(baseTS.Time.Add(time.Minute)).
+					withFirstObserved(baseTS.Time.Add(time.Minute)),
+				persisted,
+			),
 		},
 		{
 			name: "scrape_new_and_old_violations",
 			scraped: []ViolationRecord{
 				// Existing violation with newer timestamp.
-				baseViolation.withTimestamp(baseTS.Time.Add(time.Hour)),
+				baseObservation.withTimestamp(baseTS.Time.Add(time.Hour)),
 				// New violation.
-				baseViolation.withDest("ns2", "svc2").withDstPort(443).
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
 					withTimestamp(baseTS.Time.Add(time.Minute)),
 			},
-			initialStatus: baseStatus,
-			expectedStatus: WorkloadNetworkPolicyStatus{
-				Violations: []ViolationRecord{
-					// The existing violation keeps its id and gets the newer timestamp.
-					baseViolation.withDest("ns2", "svc").withDstPort(80).
-						withID(0).withTimestamp(baseTS.Time.Add(time.Hour)),
-					// New violation gets a new id.
-					baseViolation.withDest("ns2", "svc2").withDstPort(443).
-						withID(2).withTimestamp(baseTS.Time.Add(time.Minute)),
-				},
-				// ViolationCount bumps for every observed record.
-				ViolationCount: 3,
-			},
+			initialStatus: statusWith(persisted),
+			expectedStatus: observedStatus(3,
+				baseObservation.withDest("ns2", "svc").withDstPort(80).
+					withID(0).withOccurrences(2).
+					withTimestamp(baseTS.Time.Add(time.Hour)).
+					withFirstObserved(baseTS.Time),
+				baseObservation.withDest("ns2", "svc2").withDstPort(443).
+					withID(2).withOccurrences(1).
+					withTimestamp(baseTS.Time.Add(time.Minute)).
+					withFirstObserved(baseTS.Time.Add(time.Minute)),
+			),
 		},
 		{
 			name: "trim_to_MaxViolationRecords",
 			scraped: []ViolationRecord{
-				baseViolation.withDest("ns2", "overflow").withDstPort(9999).
-					withID(0).withTimestamp(baseTS.Time.Add(101 * time.Minute)),
+				baseObservation.withDest("ns2", "overflow").withDstPort(9999).
+					withTimestamp(baseTS.Time.Add(101 * time.Minute)),
 			},
 			initialStatus: func() WorkloadNetworkPolicyStatus {
 				r := make([]ViolationRecord, maxViolationRecords)
 				for i := range r {
-					r[i] = baseViolation.withDest("ns2", fmt.Sprintf("svc-%d", i+1)).
+					ts := baseTS.Time.Add(time.Duration(i+1) * time.Minute)
+					r[i] = baseObservation.withDest("ns2", fmt.Sprintf("svc-%d", i+1)).
 						withDstPort(int32(i + 1)).
-						withID(int64(i)).
-						withTimestamp(baseTS.Time.Add(time.Duration(i+1) * time.Minute))
+						withID(int64(i)).withOccurrences(1).withFirstObserved(ts).
+						withTimestamp(ts)
 				}
 				return WorkloadNetworkPolicyStatus{
 					Violations:     r,
@@ -208,17 +291,19 @@ func TestMergeScrapedViolations(t *testing.T) {
 			expectedStatus: func() WorkloadNetworkPolicyStatus {
 				r := make([]ViolationRecord, maxViolationRecords+1)
 				for i := range r {
-					r[i] = baseViolation.withDest("ns2", fmt.Sprintf("svc-%d", i+1)).
+					ts := baseTS.Time.Add(time.Duration(i+1) * time.Minute)
+					r[i] = baseObservation.withDest("ns2", fmt.Sprintf("svc-%d", i+1)).
 						withDstPort(int32(i + 1)).
-						withID(int64(i)).
-						withTimestamp(baseTS.Time.Add(time.Duration(i+1) * time.Minute))
+						withID(int64(i)).withOccurrences(1).withFirstObserved(ts).
+						withTimestamp(ts)
 				}
 				// Replace the last entry with the overflow record.
 				// The merge assigns ID = ViolationCount (100) before incrementing.
-				r[maxViolationRecords] = baseViolation.withDest("ns2", "overflow").
+				r[maxViolationRecords] = baseObservation.withDest("ns2", "overflow").
 					withDstPort(9999).
-					withID(100).
-					withTimestamp(baseTS.Time.Add(101 * time.Minute))
+					withID(100).withOccurrences(1).
+					withTimestamp(baseTS.Time.Add(101 * time.Minute)).
+					withFirstObserved(baseTS.Time.Add(101 * time.Minute))
 				slices.SortStableFunc(r, func(a, b ViolationRecord) int {
 					return b.Timestamp.Time.Compare(a.Timestamp.Time)
 				})
@@ -773,6 +858,12 @@ func TestRecomputeStatus(t *testing.T) {
 		require.Len(t, wnp.Status.AcknowledgedViolations, 1)
 		require.Len(t, ack, 1)
 		require.Equal(t, "known issue", ack[0].Reason)
+
+		archived := ack[0].Violation
+		require.Equal(t, int64(1), archived.Occurrences)
+		require.Equal(t, v1.Timestamp, archived.FirstObservedTimestamp)
+		require.Equal(t, int64(1), wnp.Status.Violations[0].Occurrences)
+		require.Equal(t, v2.Timestamp, wnp.Status.Violations[0].FirstObservedTimestamp)
 
 		// ObservedGeneration should be set.
 		require.Equal(t, wnp.Generation, wnp.Status.ObservedGeneration)

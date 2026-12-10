@@ -824,6 +824,13 @@ spec:
                           maximum: 65535
                           minimum: 0
                           type: integer
+                        firstObservedTimestamp:
+                          description: |-
+                            FirstObservedTimestamp is the event timestamp of the observation that
+                            created this record. It is never lowered by out-of-order observations,
+                            and is zero for records persisted before this field existed.
+                          format: date-time
+                          type: string
                         id:
                           description: |-
                             ID is a per-policy unique identifier allocated by the controller
@@ -835,6 +842,15 @@ spec:
                             field-management machinery used by controller-runtime's test
                             fixtures; the counter is monotonically increasing and never goes
                             negative, so the sign bit is never set in practice.
+                          format: int64
+                          type: integer
+                        occurrences:
+                          default: 1
+                          description: |-
+                            Occurrences counts how many observations were merged into this record,
+                            including ones with an older Timestamp. Like ViolationCount it counts
+                            scraper events, not unique sessions, but per record rather than per
+                            policy. Records persisted before this field existed read as 1.
                           format: int64
                           type: integer
                         protocol:
@@ -1114,6 +1130,13 @@ spec:
                       maximum: 65535
                       minimum: 0
                       type: integer
+                    firstObservedTimestamp:
+                      description: |-
+                        FirstObservedTimestamp is the event timestamp of the observation that
+                        created this record. It is never lowered by out-of-order observations,
+                        and is zero for records persisted before this field existed.
+                      format: date-time
+                      type: string
                     id:
                       description: |-
                         ID is a per-policy unique identifier allocated by the controller
@@ -1125,6 +1148,15 @@ spec:
                         field-management machinery used by controller-runtime's test
                         fixtures; the counter is monotonically increasing and never goes
                         negative, so the sign bit is never set in practice.
+                      format: int64
+                      type: integer
+                    occurrences:
+                      default: 1
+                      description: |-
+                        Occurrences counts how many observations were merged into this record,
+                        including ones with an older Timestamp. Like ViolationCount it counts
+                        scraper events, not unique sessions, but per record rather than per
+                        policy. Records persisted before this field existed read as 1.
                       format: int64
                       type: integer
                     protocol:

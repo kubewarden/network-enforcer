@@ -58,9 +58,8 @@ func (v ViolationRecord) Key() ViolationRecordKey {
 }
 
 // ViolationInfo holds the details of a single network policy violation without
-// the controller-assigned ID. Backend scrapers produce observations in this
-// shape (see violation.Observation); the controller assigns the ID
-// when it persists the record into wnp.Status.Violations.
+// the controller-assigned ID and occurrence bookkeeping. Backend scrapers
+// produce observations in this shape (see violation.Observation).
 // +kubebuilder:object:generate=true
 type ViolationInfo struct {
 	// Timestamp is when the violation last occurred.
@@ -113,6 +112,18 @@ type ViolationRecord struct {
 	// fixtures; the counter is monotonically increasing and never goes
 	// negative, so the sign bit is never set in practice.
 	ID int64 `json:"id"`
+	// Occurrences counts how many observations were merged into this record,
+	// including ones with an older Timestamp. Like ViolationCount it counts
+	// scraper events, not unique sessions, but per record rather than per
+	// policy. Records persisted before this field existed read as 1.
+	// +kubebuilder:default=1
+	// +optional
+	Occurrences int64 `json:"occurrences,omitempty"`
+	// FirstObservedTimestamp is the event timestamp of the observation that
+	// created this record. It is never lowered by out-of-order observations,
+	// and is zero for records persisted before this field existed.
+	// +optional
+	FirstObservedTimestamp metav1.Time `json:"firstObservedTimestamp,omitempty"`
 }
 
 // AcknowledgedViolationRecord wraps a ViolationRecord together with the
@@ -308,8 +319,11 @@ func (s *WorkloadNetworkPolicyStatus) mergeScrapedViolations(scraped []Violation
 			if v.Timestamp.Time.After(s.Violations[idx].Timestamp.Time) {
 				s.Violations[idx].Timestamp = v.Timestamp
 			}
+			s.Violations[idx].Occurrences++
 		} else {
 			v.ID = s.ViolationCount
+			v.Occurrences = 1
+			v.FirstObservedTimestamp = v.Timestamp
 			s.Violations = append(s.Violations, v)
 			indexByKey[key] = len(s.Violations) - 1
 		}

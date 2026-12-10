@@ -311,11 +311,15 @@ func startStatusSync(
 	t.Helper()
 
 	reg := prometheus.NewRegistry()
-	sync, err := controller.NewWorkloadNetworkPolicyStatusSync(cl, &controller.WorkloadNetworkPolicyStatusSyncConfig{
-		UpdateInterval:    10 * time.Millisecond,
-		ViolationBuffer:   buffer,
-		MetricsRegisterer: reg,
-	})
+	sync, err := controller.NewWorkloadNetworkPolicyStatusSync(
+		cl,
+		cl,
+		&controller.WorkloadNetworkPolicyStatusSyncConfig{
+			UpdateInterval:    10 * time.Millisecond,
+			ViolationBuffer:   buffer,
+			MetricsRegisterer: reg,
+		},
+	)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())

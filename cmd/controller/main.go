@@ -596,6 +596,7 @@ func setupControllers(
 	conf.wnpStatusSyncConfig.MetricsRegisterer = ctrlmetrics.Registry
 	wnpStatusSync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		mgr.GetClient(),
+		mgr.GetAPIReader(),
 		&conf.wnpStatusSyncConfig,
 	)
 	if err != nil {
