@@ -541,8 +541,20 @@ func TestClearAllowedIstioViolations(t *testing.T) {
 					To:   []IstioTo{{Operation: IstioOperation{Ports: []string{"80"}}}},
 				},
 			},
-			violation: base,
+			violation: appViolation,
 			expected:  nil,
+		},
+		{
+			// In Istio, `*` matches only an authenticated peer.
+			name: "wildcard_principal_keeps_missing_identity",
+			rules: []IstioAuthorizationPolicyRule{
+				{
+					From: []IstioFrom{{Source: IstioSource{Principals: []string{"*"}}}},
+					To:   []IstioTo{{Operation: IstioOperation{Ports: []string{"80"}}}},
+				},
+			},
+			violation: base,
+			expected:  []ViolationRecord{base},
 		},
 		{
 			name: "empty_from_matches_any_source",

@@ -55,6 +55,13 @@ message PolicyEvent {
   string destination_namespaced_name = 3;
   string policy = 4;
   string source_address = 5;
+  // source_identity is the SPIFFE identity ztunnel reported for the peer.
+  // It is set on every protect event: empty when ztunnel reported that the peer
+  // has no identity (a caller outside the mesh). It is unset when no identity
+  // was reported at all, that is on monitor events and by agents that predate
+  // this field, and the controller then falls back to the identity it derives
+  // from pod state.
+  optional string source_identity = 6;
 }
 
 message GetStatusRequest {}
