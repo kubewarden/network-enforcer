@@ -236,6 +236,9 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 	if s.Enricher != nil {
 		observation = s.Enricher.Enrich(ctx, s.Logger, observation)
 	}
+	if identity := policy.SourceIdentity; identity != nil {
+		observation.Source.Identity = strings.TrimPrefix(*identity, spiffeURIPrefix)
+	}
 	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
 	if s.ViolationBuffer != nil {
 		if dropped := s.ViolationBuffer.Record(observation); dropped {

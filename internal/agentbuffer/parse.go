@@ -56,11 +56,17 @@ func toPolicyEvent(parsed ztunnel.Event) *agentv1.PolicyEvent {
 	if parsed.Type == types.EventTypeMonitor {
 		mode = agentv1.PolicyMode_POLICY_MODE_MONITOR
 	}
-	return &agentv1.PolicyEvent{
+	event := &agentv1.PolicyEvent{
 		Mode: mode, Message: parsed.Message,
 		DestinationNamespacedName: parsed.DestinationNamespacedName,
 		Policy:                    parsed.Policy, SourceAddress: parsed.SourceAddress,
 	}
+	// Protect events come from the access line, which reports the peer
+	// identity(empty outside the mesh). Dry-run lines report no identity.
+	if parsed.Type == types.EventTypeProtect {
+		event.SourceIdentity = &parsed.SourceIdentity
+	}
+	return event
 }
 
 // rawJSONBody strips a CRI prefix only after Parse accepted the complete line.

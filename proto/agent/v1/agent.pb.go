@@ -328,8 +328,11 @@ type PolicyEvent struct {
 	DestinationNamespacedName string                 `protobuf:"bytes,3,opt,name=destination_namespaced_name,json=destinationNamespacedName,proto3" json:"destination_namespaced_name,omitempty"`
 	Policy                    string                 `protobuf:"bytes,4,opt,name=policy,proto3" json:"policy,omitempty"`
 	SourceAddress             string                 `protobuf:"bytes,5,opt,name=source_address,json=sourceAddress,proto3" json:"source_address,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// Set only when ztunnel reports the peer identity for the event. It is empty
+	// for a caller outside the mesh.
+	SourceIdentity *string `protobuf:"bytes,6,opt,name=source_identity,json=sourceIdentity,proto3,oneof" json:"source_identity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PolicyEvent) Reset() {
@@ -393,6 +396,13 @@ func (x *PolicyEvent) GetPolicy() string {
 func (x *PolicyEvent) GetSourceAddress() string {
 	if x != nil {
 		return x.SourceAddress
+	}
+	return ""
+}
+
+func (x *PolicyEvent) GetSourceIdentity() string {
+	if x != nil && x.SourceIdentity != nil {
+		return *x.SourceIdentity
 	}
 	return ""
 }
@@ -537,13 +547,15 @@ const file_proto_agent_v1_agent_proto_rawDesc = "" +
 	"\x15destination_namespace\x18\x03 \x01(\tH\x01R\x14destinationNamespace\x88\x01\x01\x12)\n" +
 	"\x10destination_port\x18\x04 \x01(\tR\x0fdestinationPortB\x13\n" +
 	"\x11_destination_nameB\x18\n" +
-	"\x16_destination_namespace\"\xd0\x01\n" +
+	"\x16_destination_namespace\"\x92\x02\n" +
 	"\vPolicyEvent\x12(\n" +
 	"\x04mode\x18\x01 \x01(\x0e2\x14.agent.v1.PolicyModeR\x04mode\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12>\n" +
 	"\x1bdestination_namespaced_name\x18\x03 \x01(\tR\x19destinationNamespacedName\x12\x16\n" +
 	"\x06policy\x18\x04 \x01(\tR\x06policy\x12%\n" +
-	"\x0esource_address\x18\x05 \x01(\tR\rsourceAddress\"\x12\n" +
+	"\x0esource_address\x18\x05 \x01(\tR\rsourceAddress\x12,\n" +
+	"\x0fsource_identity\x18\x06 \x01(\tH\x00R\x0esourceIdentity\x88\x01\x01B\x12\n" +
+	"\x10_source_identity\"\x12\n" +
 	"\x10GetStatusRequest\"\xa8\x02\n" +
 	"\x11GetStatusResponse\x12'\n" +
 	"\x0fbuffered_events\x18\x05 \x01(\x04R\x0ebufferedEvents\x12\x1d\n" +
@@ -616,6 +628,7 @@ func file_proto_agent_v1_agent_proto_init() {
 		(*Event_Policy)(nil),
 	}
 	file_proto_agent_v1_agent_proto_msgTypes[3].OneofWrappers = []any{}
+	file_proto_agent_v1_agent_proto_msgTypes[4].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

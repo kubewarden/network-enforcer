@@ -55,6 +55,9 @@ message PolicyEvent {
   string destination_namespaced_name = 3;
   string policy = 4;
   string source_address = 5;
+  // Set only when ztunnel reports the peer identity for the event. It is empty
+  // for a caller outside the mesh.
+  optional string source_identity = 6;
 }
 
 message GetStatusRequest {}
