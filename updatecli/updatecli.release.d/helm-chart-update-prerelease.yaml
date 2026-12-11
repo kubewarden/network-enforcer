@@ -103,7 +103,7 @@ targets:
       key: $.controller.provider.istio.agent.image.tag
   update_readme:
     scmid: default
-    name: Update Helm chart README
+    name: update Helm chart README
     kind: file
     sourceid: readmeFile
     spec:
