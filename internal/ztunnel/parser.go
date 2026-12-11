@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"strings"
 
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+
 	"github.com/kubewarden/network-enforcer/internal/types"
 )
 
@@ -31,6 +34,8 @@ type Event struct {
 type record struct {
 	Message              string        `json:"message"`
 	Direction            string        `json:"direction"`
+	Error                string        `json:"error"`
+	SourceAddress        string        `json:"src.addr"`
 	SourceIdentity       string        `json:"src.identity"`
 	DestinationIdentity  string        `json:"dst.identity"`
 	DestinationName      *string       `json:"dst.workload"`
@@ -50,6 +55,14 @@ type inboundRecord struct {
 }
 
 var errInvalidCRI = errors.New("invalid CRI log prefix")
+
+// ztunnel writes these error texts in the access line of a connection that an
+// AuthorizationPolicy rejects.
+const (
+	policyRejectionPrefix = "connection closed due to policy rejection: "
+	notAllowedReason      = "allow policies exist, but none allowed"
+	explicitDenyPrefix    = "explicitly denied by: "
+)
 
 // Parse parses one CRI log line. The boolean is false for a valid record that
 // does not produce an event. Malformed CRI, JSON, or field types return an
@@ -84,10 +97,25 @@ func Parse(line []byte) (Event, bool, error) {
 	switch rec.Message {
 	case "dry-run: deny policy match", "dry-run: no allow policies match":
 		event.Type = types.EventTypeMonitor
-	case "deny policy match", "no allow policies matched":
-		event.Type = types.EventTypeProtect
 	case "connection complete":
-		if rec.Direction != "inbound" || rec.SourceIdentity == "" || rec.DestinationIdentity == "" {
+		if rec.Direction != "inbound" {
+			return Event{}, false, nil
+		}
+		// Protect events come from the access line, not from the authorization
+		// line: for a caller outside the mesh, only the access line has the
+		// source information.
+		if policy, rejected := rejectingPolicy(rec.Error); rejected {
+			event.Type = types.EventTypeProtect
+			event.DestinationNamespacedName = k8stypes.NamespacedName{
+				Namespace: ptr.Deref(rec.DestinationNamespace, ""),
+				Name:      ptr.Deref(rec.DestinationName, ""),
+			}.String()
+			event.Policy = policy
+			event.SourceAddress = rec.SourceAddress
+			event.SourceIdentity = rec.SourceIdentity
+			return event, true, nil
+		}
+		if rec.SourceIdentity == "" || rec.DestinationIdentity == "" {
 			return Event{}, false, nil
 		}
 		event.Type = types.EventTypeLearn
@@ -104,6 +132,19 @@ func Parse(line []byte) (Event, bool, error) {
 	event.Policy = rec.Policy
 	event.SourceAddress = rec.Inbound.Peer
 	return event, true, nil
+}
+
+// rejectingPolicy reports whether an access-line error is an AuthorizationPolicy
+// rejection, and returns the denying policy for an explicit deny.
+func rejectingPolicy(accessError string) (string, bool) {
+	reason, found := strings.CutPrefix(accessError, policyRejectionPrefix)
+	if !found {
+		return "", false
+	}
+	if policy, denied := strings.CutPrefix(reason, explicitDenyPrefix); denied {
+		return policy, true
+	}
+	return "", reason == notAllowedReason
 }
 
 func extractPort(address string) string {

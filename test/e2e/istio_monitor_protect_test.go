@@ -1,7 +1,9 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,8 +13,12 @@ import (
 	"istio.io/api/annotation"
 	istiosecurityv1beta1 "istio.io/api/security/v1beta1"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/e2e-framework/klient/wait"
+	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
 	"github.com/kubewarden/network-enforcer/api/v1alpha1"
@@ -107,7 +113,7 @@ func checkIstioAuthorizationPolicy(
 		rule := ap.Spec.GetRules()[0]
 		require.Len(t, rule.GetFrom(), 1, "rule should have exactly one From")
 		require.Equal(t,
-			[]string{istioPrincipal(namespace, simpleAppClientServiceAccount)},
+			[]string{istioPrincipal(namespace)},
 			rule.GetFrom()[0].GetSource().GetPrincipals(),
 			"rule principals do not match expected",
 		)
@@ -225,8 +231,94 @@ func assertViolationWithAction(
 			"ALLOW-miss violation should carry the owning WorkloadNetworkPolicy name")
 		require.Equal(t, namespace, v.DenyingPolicyNamespace,
 			"ALLOW-miss violation should carry the owning WorkloadNetworkPolicy namespace")
+		require.Equal(t, v1alpha1.WorkloadRef{
+			Namespace: namespace,
+			OwnerKind: v1alpha1.WorkloadKindDeployment,
+			OwnerName: simpleAppClientDeploymentName,
+			Identity:  istioPrincipal(namespace),
+		}, v.Source, "violation source should be the meshed client")
 		found = true
 		break
 	}
 	require.True(t, found, "no violation with action %q found for detailed assertion", action)
+}
+
+// outsideMeshClientName is the client Deployment that runs in a namespace that
+// is not in the mesh, so it calls the server without a mesh identity.
+const outsideMeshClientName = "outside-client"
+
+// outsideMeshTrafficRecorded calls the server, in protect mode, from a pod in a
+// namespace outside the mesh. ztunnel rejects the call because the caller has
+// no identity that the policy allows. The violation must name the caller and
+// must not have an identity, because the caller did not present one.
+func outsideMeshTrafficRecorded(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+	t.Helper()
+	namespace := getNamespace(ctx)
+	outsideNamespace := namespace + "-outside"
+	client := getSecurityV1Alpha1Client(ctx)
+
+	require.NoError(t, client.Create(ctx, &corev1.Namespace{Name: outsideNamespace}),
+		"failed to create namespace %q", outsideNamespace)
+	t.Cleanup(func() {
+		// The test namespace teardown does not cover this namespace.
+		_ = client.Delete(context.WithoutCancel(ctx), &corev1.Namespace{Name: outsideNamespace})
+	})
+	labels := map[string]string{"app": outsideMeshClientName}
+	require.NoError(t, client.Create(ctx, &appsv1.Deployment{
+		Name: outsideMeshClientName, Namespace: outsideNamespace,
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				Labels: labels,
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: outsideMeshClientName, Image: "nicolaka/netshoot:v0.16", Command: []string{"sleep", "10d"},
+				}}},
+			},
+		},
+	}), "failed to create Deployment %q", outsideMeshClientName)
+	require.NoError(t, wait.For(
+		conditions.New(client).DeploymentAvailable(outsideMeshClientName, outsideNamespace),
+		wait.WithContext(ctx), wait.WithTimeout(defaultOperationTimeout),
+	), "Deployment %q is not available", outsideMeshClientName)
+
+	const payload = "outside-mesh-e2e-payload"
+	command := []string{"sh", "-c", fmt.Sprintf("printf %s | nc -w 2 http-service.%s %d",
+		strconv.Quote(payload), namespace, simpleAppTCPServicePort)}
+	var violation v1alpha1.ViolationRecord
+	err := wait.For(func(ctx context.Context) (bool, error) {
+		// Call again on each poll, in case an earlier call happened before ztunnel enforced the policy.
+		var stdout, stderr bytes.Buffer
+		execCtx, cancel := context.WithTimeout(ctx, defaultPodExecTimeout)
+		defer cancel()
+		_ = client.ExecInDeployment(execCtx, outsideNamespace, outsideMeshClientName, command, &stdout, &stderr)
+		if strings.Contains(stdout.String(), payload) {
+			t.Logf("traffic from outside the mesh still echoing")
+			return false, nil
+		}
+
+		var policy v1alpha1.WorkloadNetworkPolicy
+		if err := client.Get(ctx, istioIngressProposalName, namespace, &policy); err != nil {
+			return false, nil
+		}
+		for _, v := range policy.Status.Violations {
+			if v.Action == v1alpha1.WorkloadNetworkPolicyModeProtect && v.Source.Namespace == outsideNamespace {
+				violation = v
+				return true, nil
+			}
+		}
+		t.Logf("no violation from namespace %q yet; current violations: %+v",
+			outsideNamespace, policy.Status.Violations)
+		return false, nil
+	}, wait.WithContext(ctx), wait.WithTimeout(defaultOperationTimeout), wait.WithInterval(2*time.Second))
+	require.NoError(t, err, "expected a protect violation from namespace %q", outsideNamespace)
+
+	require.Equal(t, v1alpha1.WorkloadRef{
+		Namespace: outsideNamespace,
+		OwnerKind: v1alpha1.WorkloadKindDeployment,
+		OwnerName: outsideMeshClientName,
+	}, violation.Source, "violation source must name the caller outside the mesh, without an identity")
+	require.Equal(t, namespace, violation.Dest.Namespace, "violation destination namespace does not match expected")
+	require.Equal(t, simpleAppServerDeploymentName, violation.Dest.OwnerName,
+		"violation destination should be the server deployment")
+	return ctx
 }
