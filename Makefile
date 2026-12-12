@@ -155,7 +155,7 @@ CONTROLLER_TOOLS_VERSION ?= v0.23.0
 # renovate: datasource=go depName=github.com/losisin/helm-values-schema-json/v2
 HELM_VALUES_SCHEMA_JSON_VERSION ?= v2.6.1
 # renovate: datasource=go depName=github.com/bufbuild/buf
-BUF_VERSION ?= v1.75.0
+BUF_VERSION ?= v1.76.0
 
 #ENVTEST_VERSION is the version of controller-runtime. setup-envtest uses the same version tags (i.e. v0.20.4)
 ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
