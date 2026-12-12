@@ -1,6 +1,6 @@
 module github.com/kubewarden/network-enforcer
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/avast/retry-go/v5 v5.1.1
