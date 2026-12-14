@@ -130,7 +130,7 @@ func istioBackendSpec(namespace string, spec correlationWNPSpec) securityv1alpha
 		istioSpec.Rules = []securityv1alpha1.IstioAuthorizationPolicyRule{{
 			From: []securityv1alpha1.IstioFrom{{
 				Source: securityv1alpha1.IstioSource{
-					Principals: []string{istioPrincipal(namespace, simpleAppClientServiceAccount)},
+					Principals: []string{istioPrincipal(namespace)},
 				},
 			}},
 			To: []securityv1alpha1.IstioTo{{

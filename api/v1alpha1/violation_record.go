@@ -206,6 +206,12 @@ func istioRuleAllowsSource(rule IstioAuthorizationPolicyRule, src WorkloadRef) b
 		if len(from.Source.Principals) == 0 {
 			return true
 		}
+		if src.Identity == "" {
+			// A rule that names principals only allows authenticated peers: in
+			// Istio even `*` means "any mTLS principal". A source ztunnel reported
+			// without an identity is therefore not allowed by this rule.
+			continue
+		}
 		for _, principal := range from.Source.Principals {
 			if principal == "*" || principal == src.Identity {
 				return true

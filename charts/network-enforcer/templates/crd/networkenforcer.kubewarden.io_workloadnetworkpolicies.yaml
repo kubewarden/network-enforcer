@@ -758,7 +758,9 @@ spec:
                             identity:
                               description: |-
                                 Identity is the istio-specific workload identity.
-                                This field is not populated for other providers.
+                                This field is not populated for other providers. It is the identity the
+                                data plane reported for the workload, so it is empty when the workload has
+                                none: a caller outside the mesh presents no SPIFFE identity.
                               type: string
                             namespace:
                               description: Namespace is the Kubernetes namespace of
@@ -862,7 +864,9 @@ spec:
                             identity:
                               description: |-
                                 Identity is the istio-specific workload identity.
-                                This field is not populated for other providers.
+                                This field is not populated for other providers. It is the identity the
+                                data plane reported for the workload, so it is empty when the workload has
+                                none: a caller outside the mesh presents no SPIFFE identity.
                               type: string
                             namespace:
                               description: Namespace is the Kubernetes namespace of
@@ -1065,7 +1069,9 @@ spec:
                         identity:
                           description: |-
                             Identity is the istio-specific workload identity.
-                            This field is not populated for other providers.
+                            This field is not populated for other providers. It is the identity the
+                            data plane reported for the workload, so it is empty when the workload has
+                            none: a caller outside the mesh presents no SPIFFE identity.
                           type: string
                         namespace:
                           description: Namespace is the Kubernetes namespace of the
@@ -1168,7 +1174,9 @@ spec:
                         identity:
                           description: |-
                             Identity is the istio-specific workload identity.
-                            This field is not populated for other providers.
+                            This field is not populated for other providers. It is the identity the
+                            data plane reported for the workload, so it is empty when the workload has
+                            none: a caller outside the mesh presents no SPIFFE identity.
                           type: string
                         namespace:
                           description: Namespace is the Kubernetes namespace of the

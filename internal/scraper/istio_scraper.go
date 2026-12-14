@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -235,6 +236,30 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 	observation := policyEventToObservation(event, policy)
 	if s.Enricher != nil {
 		observation = s.Enricher.Enrich(ctx, s.Logger, observation)
+	}
+	if identity := policy.SourceIdentity; identity != nil {
+		// ztunnel reports a SPIFFE URI over mTLS, and an empty value for a caller
+		// outside the mesh. Leave the identity unknown for anything else instead
+		// of publishing a value the rule principals could match by accident.
+		observation.Source.Identity = ""
+		if *identity != "" {
+			srcIdentity, isSPIFFE := strings.CutPrefix(*identity, spiffeURIPrefix)
+			if isSPIFFE {
+				observation.Source.Identity = srcIdentity
+			} else {
+				s.Logger.WarnContext(ctx, "Ignoring source identity without a SPIFFE prefix",
+					srcIdentityKey, *identity)
+			}
+		}
+	}
+	if observation.Source.Namespace == "" && observation.Source.OwnerKind == "" {
+		// The source did not resolve to a pod (for example a caller from outside
+		// the cluster). It is identified by its address alone, so key it by host:
+		// keeping the ephemeral source port would make every reconnect a new
+		// violation record.
+		if host, _, err := net.SplitHostPort(observation.Source.OwnerName); err == nil {
+			observation.Source.OwnerName = host
+		}
 	}
 	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
 	if s.ViolationBuffer != nil {
