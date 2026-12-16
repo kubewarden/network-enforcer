@@ -8,8 +8,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -414,6 +417,52 @@ func TestSetupExportsAllSignals(t *testing.T) {
 	require.Len(t, secondLogs, len(logs))
 	require.Len(t, secondTraces, len(traces))
 	require.Len(t, secondMetrics, len(metrics))
+}
+
+func TestSetupExportsAllSignalsOverHTTP(t *testing.T) {
+	clearOTelEnv(t)
+	resetOTelGlobals(t)
+	var mu sync.Mutex
+	var requests []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/{signal}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "application/x-protobuf" {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+
+	logger, _, shutdown, err := Setup(t.Context(), "network-enforcer", "v1.2.3")
+	require.NoError(t, err)
+	record := otellog.Record{}
+	record.SetBody(attribute.StringValue("policy_violation_acknowledged"))
+	logger.Emit(t.Context(), record)
+	_, span := Tracer("internal/test").Start(t.Context(), "test-span")
+	span.End()
+	counter, err := Meter("internal/test").Int64Counter("test_counter")
+	require.NoError(t, err)
+	counter.Add(t.Context(), 1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, shutdown(ctx))
+	mu.Lock()
+	defer mu.Unlock()
+	require.ElementsMatch(t, []string{"/v1/logs", "/v1/traces", "/v1/metrics"}, requests)
 }
 
 func TestSetupSampling(t *testing.T) {

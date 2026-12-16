@@ -14,7 +14,9 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -100,11 +102,11 @@ func Setup(
 		return nil, nil, nil, err
 	}
 	res := buildResource(ctx, serviceName, serviceVersion)
-	traceExporter, err := otlptracegrpc.New(ctx)
+	traceExporter, err := newTraceExporter(ctx, protocol)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("creating OTLP trace exporter: %w", err)
 	}
-	metricExporter, err := otlpmetricgrpc.New(ctx)
+	metricExporter, err := newMetricExporter(ctx, protocol)
 	if err != nil {
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), rollbackShutdownTimeout)
 		defer cancel()
@@ -141,6 +143,20 @@ func Setup(
 	otel.SetMeterProvider(meterProvider)
 
 	return logger, clientProvider, newShutdown(logProvider, tracerProvider, clientProvider, meterProvider), nil
+}
+
+func newTraceExporter(ctx context.Context, protocol otlp.Protocol) (sdktrace.SpanExporter, error) {
+	if protocol == otlp.HTTPProtobuf {
+		return otlptracehttp.New(ctx)
+	}
+	return otlptracegrpc.New(ctx)
+}
+
+func newMetricExporter(ctx context.Context, protocol otlp.Protocol) (sdkmetric.Exporter, error) {
+	if protocol == otlp.HTTPProtobuf {
+		return otlpmetrichttp.New(ctx)
+	}
+	return otlpmetricgrpc.New(ctx)
 }
 
 func metricReaderOptions(opts []Option) []sdkmetric.PeriodicReaderOption {
