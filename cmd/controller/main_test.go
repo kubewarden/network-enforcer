@@ -17,13 +17,21 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
+	"context"
 	"flag"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -176,6 +184,66 @@ func TestNewProviderCertSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetupTelemetryReportsInvalidEndpoint(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317")
+	propagator := otel.GetTextMapPropagator()
+	t.Cleanup(func() { otel.SetTextMapPropagator(propagator) })
+
+	logger, shutdown, err := setupTelemetry(t.Context(), slog.Default())
+	require.ErrorContains(t, err, "failed to initialize telemetry: invalid OTLP endpoint")
+	require.Nil(t, logger)
+	require.Nil(t, shutdown)
+}
+
+func TestSetupTelemetryFlushesAfterCancellation(t *testing.T) {
+	tracerProvider, meterProvider := otel.GetTracerProvider(), otel.GetMeterProvider()
+	propagator := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(tracerProvider)
+		otel.SetMeterProvider(meterProvider)
+		otel.SetTextMapPropagator(propagator)
+	})
+
+	var receivedLogs atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/logs", func(w http.ResponseWriter, _ *http.Request) {
+		receivedLogs.Store(true)
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /v1/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "metrics rejected", http.StatusBadRequest)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+
+	var output bytes.Buffer
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger, shutdown, err := setupTelemetry(ctx, slog.New(slog.NewTextHandler(&output, nil)))
+	require.NoError(t, err)
+	t.Cleanup(shutdown)
+	require.NotNil(t, logger)
+	require.Contains(t, output.String(), "OTLP violation telemetry enabled")
+
+	var record otellog.Record
+	record.SetBody(attribute.StringValue("policy_violation_acknowledged"))
+	logger.Emit(ctx, record)
+	counter, err := otel.Meter("test").Int64Counter("test_counter")
+	require.NoError(t, err)
+	counter.Add(ctx, 1)
+
+	cancel()
+	shutdown()
+	require.True(t, receivedLogs.Load())
+	require.Contains(t, output.String(), "failed to shutdown telemetry")
+	require.Contains(t, output.String(), "metrics rejected")
 }
 
 func TestRunRejectsInvalidAgentReceiveSize(t *testing.T) {

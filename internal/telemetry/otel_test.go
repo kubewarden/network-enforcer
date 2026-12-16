@@ -301,14 +301,45 @@ func TestSetupDisabled(t *testing.T) {
 	require.NoError(t, shutdown(t.Context()))
 }
 
+func TestNewViolationLoggerDoesNotRequireGeneralEndpoint(t *testing.T) {
+	clearOTelEnv(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:1")
+
+	logger, shutdown, err := NewViolationLogger(t.Context(), "")
+	require.NoError(t, err)
+	require.NotNil(t, logger)
+	require.NoError(t, shutdown(t.Context()))
+
+	logger, shutdown, err = NewViolationLogger(t.Context(), "unsupported")
+	require.ErrorContains(t, err, "unsupported protocol")
+	require.Nil(t, logger)
+	require.Nil(t, shutdown)
+}
+
 func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 	cases := []struct {
-		name     string
-		endpoint string
-		protocol string
+		name           string
+		endpoint       string
+		protocol       string
+		certificateEnv string
+		wantErr        string
 	}{
-		{name: "invalid endpoint", endpoint: "collector:4317"},
-		{name: "invalid protocol", endpoint: "http://127.0.0.1:1", protocol: "foo"},
+		{name: "invalid endpoint", endpoint: "collector:4317", wantErr: "invalid OTLP endpoint"},
+		{name: "invalid protocol", endpoint: "http://127.0.0.1:1", protocol: "foo", wantErr: "unsupported protocol"},
+		{
+			name:           "TLS configuration for a plaintext HTTP metrics endpoint",
+			endpoint:       "http://127.0.0.1:1",
+			protocol:       "http/protobuf",
+			certificateEnv: "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+			wantErr:        "creating OTLP metric exporter",
+		},
+		{
+			name:           "TLS configuration for a plaintext HTTP logs endpoint",
+			endpoint:       "http://127.0.0.1:1",
+			protocol:       "http/protobuf",
+			certificateEnv: "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+			wantErr:        "failed to create OTLP log exporter",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,13 +347,16 @@ func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 			resetOTelGlobals(t)
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
 			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", tc.protocol)
+			if tc.certificateEnv != "" {
+				t.Setenv(tc.certificateEnv, newTestCertificates(t).caPath)
+			}
 			sentinelTP := sdktrace.NewTracerProvider()
 			sentinelMP := sdkmetric.NewMeterProvider()
 			otel.SetTracerProvider(sentinelTP)
 			otel.SetMeterProvider(sentinelMP)
 
 			logger, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 			require.Nil(t, logger)
 			require.Nil(t, clientProvider)
 			require.Nil(t, shutdown)
