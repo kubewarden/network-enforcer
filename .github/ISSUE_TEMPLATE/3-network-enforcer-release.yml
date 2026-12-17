@@ -17,14 +17,15 @@ body:
         This issue tracks the release of a new version of Network Enforcer. Please follow the checklist below to ensure a smooth release process.
         - [ ] Make sure CI is green
         - [ ] Verify that release-drafter already prepared a *draft* release with the version tag with release notes.
-        - [ ] Tag network-enforcer (manually, through `git tag` and `git push --tags`)
+        - [ ] Run the "Open release PR (open-release-pr.yml)" workflow with the release version.
+          - [ ] Check if agent and controller's image versions are correctly bumped.
+          - [ ] Check if app version and chart version are correctly bumped.
+          - [ ] Check if CI for the release PR is green. If so, merge it.
+        - [ ] Tag network-enforcer on the merged release PR commit (manually, through `git tag` and `git push --tags`)
         - [ ] Verify the "Create a new release for NetworkEnforcer (release.yml)" workflow completes without problem
           - [ ] Verify the draft release is now published
           - [ ] Verify that the container images are published on ghcr.io
-        - [ ] Check if updatecli opens a PR updating the Helm charts with the correct changes.
-          - [ ] Check if agent and controller's image versions are correctly bumped.
-          - [ ] Check if app version and chart version are correctly bumped.
-          - [ ] Check if CI for the Helm chart PR is green. If so, merge it.
+        - [ ] Check if the release opens a Sync PR on [kubewarden/helm-charts](https://github.com/kubewarden/helm-charts) with the new chart. If CI is green, merge it.
         - [ ] Verify that helm release is correctly created and new version in helm repo is accessible.
         - [ ] Check if updatecli opens a PR updating the documentation on [kubewarden/docs](https://github.com/kubewarden/docs) repository
           - [ ] The just released version is considered "stable" by the docs. It's the default one shown for the component.
