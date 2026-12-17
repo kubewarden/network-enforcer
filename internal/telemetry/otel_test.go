@@ -301,21 +301,6 @@ func TestSetupDisabled(t *testing.T) {
 	require.NoError(t, shutdown(t.Context()))
 }
 
-func TestNewViolationLoggerDoesNotRequireGeneralEndpoint(t *testing.T) {
-	clearOTelEnv(t)
-	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:1")
-
-	logger, shutdown, err := NewViolationLogger(t.Context(), "")
-	require.NoError(t, err)
-	require.NotNil(t, logger)
-	require.NoError(t, shutdown(t.Context()))
-
-	logger, shutdown, err = NewViolationLogger(t.Context(), "unsupported")
-	require.ErrorContains(t, err, "unsupported protocol")
-	require.Nil(t, logger)
-	require.Nil(t, shutdown)
-}
-
 func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -673,8 +658,9 @@ func TestBuildResource(t *testing.T) {
 
 func TestBuildResourceEnvOverridesAndFallback(t *testing.T) {
 	clearOTelEnv(t)
-	res := buildResource(t.Context(), "svc-under-test", "v1.2.3")
+	res := buildResource(t.Context(), "svc-under-test", "")
 	attrs := resourceAttrs(res)
+	require.NotContains(t, attrs, "service.version")
 	require.NotEmpty(t, attrs["service.instance.id"])
 	require.NotContains(t, attrs, "k8s.pod.name")
 	require.NotContains(t, attrs, "k8s.namespace.name")

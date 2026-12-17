@@ -7,7 +7,8 @@ COPY internal/ /src/internal
 COPY proto/ /src/proto
 COPY go.mod go.sum /src/
 COPY Makefile /src/
-RUN make controller
+ARG VERSION
+RUN make controller VERSION="$VERSION"
 
 FROM gcr.io/distroless/static:nonroot
 WORKDIR /

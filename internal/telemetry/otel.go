@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -33,7 +32,6 @@ import (
 const (
 	envOTLPEndpoint         = "OTEL_EXPORTER_OTLP_ENDPOINT"
 	envOTLPProtocol         = "OTEL_EXPORTER_OTLP_PROTOCOL"
-	serviceName             = "network-enforcer"
 	violationLoggerScope    = "network-enforcer"
 	rollbackShutdownTimeout = 5 * time.Second
 	shutdownSignalCount     = 3
@@ -53,30 +51,6 @@ func WithMetricProducer(producer sdkmetric.Producer) Option {
 			config.metricProducers = append(config.metricProducers, producer)
 		}
 	}
-}
-
-func BuildVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return ""
-	}
-	return info.Main.Version
-}
-
-func NewViolationLogger(
-	ctx context.Context,
-	protocol string,
-) (otellog.Logger, func(context.Context) error, error) {
-	proto, err := otlp.Parse(protocol)
-	if err != nil {
-		return nil, nil, err
-	}
-	res := buildResource(ctx, serviceName, BuildVersion())
-	logger, provider, err := newLogProvider(ctx, proto, res)
-	if err != nil {
-		return nil, nil, err
-	}
-	return logger, provider.Shutdown, nil
 }
 
 func Setup(
@@ -252,8 +226,10 @@ func instanceID() string {
 func buildResource(ctx context.Context, serviceName, serviceVersion string) *resource.Resource {
 	attrs := []attribute.KeyValue{
 		semconv.ServiceName(serviceName),
-		semconv.ServiceVersion(serviceVersion),
 		semconv.ServiceInstanceID(instanceID()),
+	}
+	if serviceVersion != "" {
+		attrs = append(attrs, semconv.ServiceVersion(serviceVersion))
 	}
 	if name := os.Getenv("K8S_POD_NAME"); name != "" {
 		attrs = append(attrs, semconv.K8SPodName(name))

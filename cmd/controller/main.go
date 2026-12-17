@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,6 +71,8 @@ const (
 	serviceAccountNamespaceFile    = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 	telemetryShutdownTimeout       = 10 * time.Second
 )
+
+var buildVersion string //nolint:gochecknoglobals // Set by the linker in release builds.
 
 type cacheSyncReadinessRunnable struct {
 	cache  cache.Cache
@@ -396,8 +399,18 @@ func validateProviderConfiguration(conf *config) error {
 	return nil
 }
 
+func controllerVersion() string {
+	if buildVersion != "" && buildVersion != "dev" {
+		return buildVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return ""
+}
+
 func setupTelemetry(ctx context.Context, logger *slog.Logger) (otellog.Logger, func(), error) {
-	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", telemetry.BuildVersion())
+	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
