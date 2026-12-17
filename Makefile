@@ -106,7 +106,7 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: controller
 controller: fmt ## Build controller binary.
-	CGO_ENABLED=0 GOOS=linux go build -o bin/controller ./cmd/controller
+	CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.buildVersion=$${VERSION}" -o bin/controller ./cmd/controller
 
 .PHONY: agent
 agent: fmt ## Build agent binary.

@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -54,14 +55,13 @@ import (
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/certsource"
 	"github.com/kubewarden/network-enforcer/internal/controller"
-	"github.com/kubewarden/network-enforcer/internal/events"
 	"github.com/kubewarden/network-enforcer/internal/flowdumper"
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
 	"github.com/kubewarden/network-enforcer/internal/istio"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/scraper"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/types"
-	"github.com/kubewarden/network-enforcer/internal/types/otlp"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	// +kubebuilder:scaffold:imports
 )
@@ -69,11 +69,10 @@ import (
 const (
 	defaultWnpStatusUpdateInterval = 30 * time.Second
 	serviceAccountNamespaceFile    = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
-	// otlpLogShutdownTimeout bounds the final flush of buffered log records
-	// when the manager stops. The manager context is already cancelled at
-	// that point, so the shutdown runs against a fresh context.
-	otlpLogShutdownTimeout = 10 * time.Second
+	telemetryShutdownTimeout       = 10 * time.Second
 )
+
+var buildVersion string //nolint:gochecknoglobals // Set by the linker in release builds.
 
 type cacheSyncReadinessRunnable struct {
 	cache  cache.Cache
@@ -91,11 +90,6 @@ func (r cacheSyncReadinessRunnable) Start(ctx context.Context) error {
 
 func (cacheSyncReadinessRunnable) NeedLeaderElection() bool {
 	return false
-}
-
-type otelConf struct {
-	Endpoint string
-	Protocol string
 }
 
 type metricsConf struct {
@@ -153,7 +147,6 @@ type config struct {
 	provider             providerConfig
 	agent                agentConfig
 	flowDumper           flowdumper.Config
-	otel                 otelConf
 	tlsOpts              []func(*tls.Config)
 	wnpStatusSyncConfig  controller.WorkloadNetworkPolicyStatusSyncConfig
 	// learningNamespaceSelector is a JSON LabelSelector. An empty value disables learning.
@@ -360,42 +353,6 @@ func newControllerManager(conf *config) (manager.Manager, error) {
 	return mgr, nil
 }
 
-// setupOtelLogExporter initialises the OTLP log exporter and registers
-// its shutdown runnable. Caller must ensure conf.otel.Endpoint is set.
-func setupOtelLogExporter(
-	ctx context.Context,
-	logger *slog.Logger,
-	mgr manager.Manager,
-	otelCfg otelConf,
-) (otellog.Logger, error) {
-	if err := otlp.ValidateEndpoint(otelCfg.Endpoint); err != nil {
-		return nil, err
-	}
-	eventLogger, eventShutdown, err := events.Init(ctx, otelCfg.Protocol)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize OTLP log exporter: %w", err)
-	}
-	logger.InfoContext(ctx, "OTLP violation telemetry enabled",
-		"endpoint", otelCfg.Endpoint,
-		"protocol", otelCfg.Protocol)
-
-	err = mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-		<-ctx.Done()
-		if eventShutdown != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), otlpLogShutdownTimeout)
-			defer cancel()
-			if sErr := eventShutdown(shutdownCtx); sErr != nil {
-				logger.ErrorContext(ctx, "failed to shutdown OTLP log provider", "error", sErr)
-			}
-		}
-		return nil
-	}))
-	if err != nil {
-		return nil, fmt.Errorf("unable to register OTLP log shutdown runnable: %w", err)
-	}
-	return eventLogger, nil
-}
-
 func setupFlowDumper(
 	logger *slog.Logger,
 	mgr manager.Manager,
@@ -442,6 +399,35 @@ func validateProviderConfiguration(conf *config) error {
 	return nil
 }
 
+func controllerVersion() string {
+	if buildVersion != "" && buildVersion != "dev" {
+		return buildVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return ""
+}
+
+func setupTelemetry(ctx context.Context, logger *slog.Logger) (otellog.Logger, func(), error) {
+	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion())
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
+	}
+	if eventLogger != nil {
+		logger.InfoContext(ctx, "OTLP violation telemetry enabled",
+			"endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
+			"protocol", os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"))
+	}
+	return eventLogger, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), telemetryShutdownTimeout)
+		defer cancel()
+		if sErr := shutdown(shutdownCtx); sErr != nil {
+			logger.ErrorContext(ctx, "failed to shutdown telemetry", "error", sErr)
+		}
+	}, nil
+}
+
 func run(logger *slog.Logger, conf *config) error {
 	if err := validateProviderConfiguration(conf); err != nil {
 		return err
@@ -472,13 +458,11 @@ func run(logger *slog.Logger, conf *config) error {
 		return fmt.Errorf("unable to set up WorkloadNetworkPolicy target indexer: %w", err)
 	}
 
-	var eventLogger otellog.Logger
-	if conf.otel.Endpoint != "" {
-		eventLogger, err = setupOtelLogExporter(ctx, logger, mgr, conf.otel)
-		if err != nil {
-			return err
-		}
+	eventLogger, shutdownTelemetry, err := setupTelemetry(ctx, logger)
+	if err != nil {
+		return err
 	}
+	defer shutdownTelemetry()
 
 	// Create the violation ring buffer shared
 	violationBuffer := ringbuf.New[violation.Observation]()
@@ -702,9 +686,6 @@ func main() {
 	flag.StringVar(&conf.learningNamespaceSelector, "learning-namespace-selector", "",
 		"Namespace selector for learning. Accepts a JSON LabelSelector. An empty value disables learning.")
 	flag.Parse()
-	// The OpenTelemetry SDK reads the other OTEL_EXPORTER_OTLP_* variables itself.
-	conf.otel.Endpoint = os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-	conf.otel.Protocol = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
 
 	parsedLogLevel, err := parseLogLevel(conf.logLevel)
 	if err != nil {
