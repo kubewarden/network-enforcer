@@ -9,10 +9,15 @@ GOBIN=$(shell go env GOBIN)
 endif
 
 # CONTAINER_TOOL defines the container tool to be used for building images.
-# Be aware that the target commands are only tested with Docker which is
-# scaffolded by default. However, you might want to replace it to use other
-# tools. (i.e. podman)
+# Docker is the default. Podman (`CONTAINER_TOOL=podman`) is supported for the
+# image builds and the e2e tests, e.g. on RHEL, Oracle Linux and SUSE hosts.
 CONTAINER_TOOL ?= docker
+
+# kind selects its node provider from this variable. Keep it in sync with
+# CONTAINER_TOOL so the e2e cluster is created with the same tool.
+ifeq ($(CONTAINER_TOOL),podman)
+export KIND_EXPERIMENTAL_PROVIDER ?= podman
+endif
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 # Options are set to exit when a recipe line exits non-zero or a piped command fails.
@@ -47,8 +52,13 @@ TAG ?= latest
 define BUILD_template =
 .PHONY: build-$(1)-image
 build-$(1)-image:
+ifeq ($(CONTAINER_TOOL),docker)
 	docker buildx build -f package/Dockerfile.$(1) \
 	-t "$(REPO)/$(1):$(TAG)" --load .
+else
+	$(CONTAINER_TOOL) build -f package/Dockerfile.$(1) \
+	-t "$(REPO)/$(1):$(TAG)" .
+endif
 	@echo "Built $(REPO)/$(1):$(TAG)"
 
 E2E_DEPS += build-$(1)-image
@@ -264,7 +274,14 @@ generate-calico-goldmane-proto: download-calico-goldmane-proto $(BUF) ## Generat
 # Example: `make test-e2e E2E_USE_EXISTING_CLUSTER=true E2E_DEPENDENCIES=none`
 # Set E2E_NO_REBUILD=true to skip image building. This reuses the locally available controller and agent images.
 E2E_PROVIDER ?= istio
+.PHONY: e2e-preflight
+e2e-preflight: ## Check the host can run the kind-based e2e tests (container tool, cgroups, SELinux, inotify...).
+	CONTAINER_TOOL=$(CONTAINER_TOOL) ./hack/e2e-preflight.sh
+
 .PHONY: test-e2e
+ifneq ($(E2E_USE_EXISTING_CLUSTER),true)
+test-e2e: e2e-preflight
+endif
 test-e2e:
 ifneq ($(E2E_USE_EXISTING_CLUSTER),true)
 ifeq ($(E2E_NO_REBUILD),)
