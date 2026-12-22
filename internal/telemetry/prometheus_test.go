@@ -88,7 +88,16 @@ func TestSetupPrometheusOnly(t *testing.T) {
 
 	_, _, restartShutdown, err := Setup(t.Context(), "network-enforcer", "test", WithPrometheusRegisterer(registry))
 	require.NoError(t, err)
+	_, err = metrics.New(Meter("internal/metrics"), types.ProviderCilium, nil)
+	require.NoError(t, err)
+	families, err = registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, len(metrics.MetricNames())+1)
 	require.NoError(t, restartShutdown(ctx))
+	families, err = registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "network_enforcer_classic_total", families[0].GetName())
 }
 
 func TestSetupPrometheusRegistrationFailureKeepsPreviousExporter(t *testing.T) {

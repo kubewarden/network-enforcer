@@ -36,24 +36,28 @@ func (r *capturingRegisterer) Unregister(prometheus.Collector) bool {
 	return false
 }
 
-type registrationMarker struct {
+type registrationCollector struct {
 	descriptor *prometheus.Desc
+	collector  prometheus.Collector
 }
 
-func (m registrationMarker) Describe(descs chan<- *prometheus.Desc) {
-	descs <- m.descriptor
+func (c registrationCollector) Describe(descs chan<- *prometheus.Desc) {
+	descs <- c.descriptor
 }
 
-func (registrationMarker) Collect(chan<- prometheus.Metric) {}
+func (c registrationCollector) Collect(metrics chan<- prometheus.Metric) {
+	c.collector.Collect(metrics)
+}
 
-func newRegistrationMarker() registrationMarker {
-	return registrationMarker{
+func newRegistrationCollector(collector prometheus.Collector) registrationCollector {
+	return registrationCollector{
 		descriptor: prometheus.NewDesc(
 			"network_enforcer_otel_prometheus_exporter",
 			"Registration identity for the OTel Prometheus exporter",
 			nil,
 			nil,
 		),
+		collector: collector,
 	}
 }
 
@@ -73,23 +77,15 @@ func newPrometheusReader(registerer prometheus.Registerer) (sdkmetric.Reader, fu
 			exporter.Shutdown,
 		)
 	}
-	marker := newRegistrationMarker()
-	if registerErr := registerer.Register(marker); registerErr != nil {
-		return nil, nil, rollback(
-			fmt.Errorf("creating Prometheus exporter: %w", registerErr),
-			exporter.Shutdown,
-		)
-	}
-	if registerErr := registerer.Register(capture.collector); registerErr != nil {
-		registerer.Unregister(marker)
+	collector := newRegistrationCollector(capture.collector)
+	if registerErr := registerer.Register(collector); registerErr != nil {
 		return nil, nil, rollback(
 			fmt.Errorf("creating Prometheus exporter: %w", registerErr),
 			exporter.Shutdown,
 		)
 	}
 	unregister := func() {
-		registerer.Unregister(capture.collector)
-		registerer.Unregister(marker)
+		registerer.Unregister(collector)
 	}
 	return exporter, unregister, nil
 }
