@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -34,6 +35,7 @@ const (
 	// set to "true" to skip cluster creation, image loading, and cluster destroy.
 	useExistingClusterEnvVar = "E2E_USE_EXISTING_CLUSTER"
 	// selects the data-plane provider to set up (istio, cilium or calico).
+	// It is mandatory when E2E_USE_EXISTING_CLUSTER=true.
 	providerEnvVar        = "E2E_PROVIDER"
 	providerVersionEnvVar = "E2E_PROVIDER_VERSION"
 	agentImageEnvVar      = "E2E_AGENT_IMAGE"
@@ -84,7 +86,7 @@ func loadSuiteConfig() suiteConfig {
 		},
 		wnpStatusUpdateInterval: defaultWnpStatusUpdateInterval,
 		installClusterOnly:      readEnvOrDefault(installClusterOnlyEnvVar, ""),
-		useExistingCluster:      readEnvOrDefault(useExistingClusterEnvVar, "") != "",
+		useExistingCluster:      readEnvOrDefault(useExistingClusterEnvVar, "") == "true",
 		hasNoDependencies:       dependencies == "none",
 		dependencies: func() []string {
 			if d := strings.TrimSpace(dependencies); d != "" {
@@ -137,6 +139,18 @@ func (c suiteConfig) HasE2EDependency(name string) bool {
 		return true
 	}
 	return slices.Contains(c.dependencies, name)
+}
+
+// checkProviderIsSet returns an error if the suite uses an existing cluster and E2E_PROVIDER is not set.
+// The suite cannot know which provider an existing cluster uses.
+func (c suiteConfig) checkProviderIsSet() error {
+	if c.useExistingCluster && readEnvOrDefault(providerEnvVar, "") == "" {
+		return fmt.Errorf(
+			"%s is true, but %s is not set: set it to the provider of the cluster (istio, cilium or calico)",
+			useExistingClusterEnvVar, providerEnvVar,
+		)
+	}
+	return nil
 }
 
 func getCNIVersion(ctx context.Context, defaultVersion string) string {

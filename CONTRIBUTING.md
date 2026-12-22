@@ -289,7 +289,9 @@ provider, cert-manager and the chart, and runs the tests. The following
 environment variables change this behavior:
 
 - `E2E_USE_EXISTING_CLUSTER=true`: use the cluster of your current kubeconfig
-  instead of creating a kind cluster. Make does not rebuild the image.
+  instead of creating a kind cluster. Make does not rebuild the image. You must
+  also set `E2E_PROVIDER` to the provider of that cluster. If you do not, the
+  tests stop with an error.
 - `E2E_NO_REBUILD=true`: do not rebuild the controller image.
 - `E2E_DEPENDENCIES=none`: do not install the provider and cert-manager. Use
   this with an existing cluster that already has them.
