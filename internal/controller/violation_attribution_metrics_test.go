@@ -2,6 +2,7 @@ package controller
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,7 +22,8 @@ import (
 func TestAttributionMetricsExposedOnMetricsEndpoint(t *testing.T) {
 	t.Parallel()
 
-	sync, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, &WorkloadNetworkPolicyStatusSyncConfig{
+	logger := slog.New(slog.DiscardHandler)
+	sync, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, logger, &WorkloadNetworkPolicyStatusSyncConfig{
 		UpdateInterval:    time.Hour,
 		MetricsRegisterer: metrics.Registry,
 	})

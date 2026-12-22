@@ -605,6 +605,7 @@ func setupControllers(
 	wnpStatusSync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		mgr.GetClient(),
 		mgr.GetAPIReader(),
+		logger,
 		&conf.wnpStatusSyncConfig,
 	)
 	if err != nil {
@@ -716,7 +717,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to parse log level: %v\n", err)
 		os.Exit(1)
 	}
-	slogHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parsedLogLevel})
+	slogHandler := telemetry.NewTraceContextHandler(
+		slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parsedLogLevel}),
+	)
 	slogger := slog.New(slogHandler).With("component", "controller")
 	slog.SetDefault(slogger)
 	ctrl.SetLogger(logr.FromSlogHandler(slogger.Handler()))

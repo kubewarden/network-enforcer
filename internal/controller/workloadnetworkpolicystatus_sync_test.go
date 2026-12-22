@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -354,7 +354,7 @@ func TestAttributeViolation(t *testing.T) {
 			})
 
 			m := newAttributionMetrics()
-			r := &WorkloadNetworkPolicyStatusSync{Client: c, logger: ctrl.Log.WithName("test"), metrics: m}
+			r := &WorkloadNetworkPolicyStatusSync{Client: c, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 			gotKey, gotReason := r.attributeViolation(t.Context(), tt.obs, fx.ownedIndex, fx.wnpByKey, duplicates)
 
@@ -385,7 +385,7 @@ func TestCorrelateViolationsToWNPs(t *testing.T) {
 
 	fx := newAttributionFixture(t)
 	m := newAttributionMetrics()
-	r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: ctrl.Log.WithName("test"), metrics: m}
+	r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 	egress := networkingv1.PolicyTypeEgress
 	frontend, backend := deploymentRef("frontend"), deploymentRef("backend")
@@ -446,7 +446,7 @@ func TestAttributeViolationOffClusterEgressPeer(t *testing.T) {
 			t.Parallel()
 			fx := newAttributionFixture(t)
 			m := newAttributionMetrics()
-			r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: ctrl.Log.WithName("test"), metrics: m}
+			r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 			result := r.correlateViolationsToWNPs(
 				t.Context(), []violation.Observation{tt.obs}, fx.ownedIndex, fx.wnpByKey,
@@ -484,7 +484,7 @@ func TestProcessWorkloadNetworkPolicy_TwoPhasePatch(t *testing.T) {
 	sync := &WorkloadNetworkPolicyStatusSync{
 		Client:         fakeClient,
 		updateInterval: time.Hour,
-		logger:         ctrl.Log.WithName("test"),
+		logger:         slog.New(slog.DiscardHandler),
 	}
 
 	violations := []securityv1alpha1.ViolationRecord{
@@ -592,7 +592,8 @@ func TestSyncCountsUnattributedWhenNoWNPs(t *testing.T) {
 func TestNewWorkloadNetworkPolicyStatusSync(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, &WorkloadNetworkPolicyStatusSyncConfig{
+	logger := slog.New(slog.DiscardHandler)
+	_, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, logger, &WorkloadNetworkPolicyStatusSyncConfig{
 		UpdateInterval: 0,
 	})
 	require.Error(t, err)
