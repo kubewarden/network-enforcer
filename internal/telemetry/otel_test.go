@@ -43,6 +43,7 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
+	"github.com/kubewarden/network-enforcer/internal/types/otlp"
 )
 
 type otlpReceiver struct {
@@ -358,6 +359,18 @@ func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 			require.NoError(t, retryShutdown(t.Context()))
 		})
 	}
+}
+
+func TestNewLogProviderRejectsUnsupportedProtocol(t *testing.T) {
+	t.Parallel()
+	logger, provider, err := newLogProvider(
+		t.Context(),
+		otlp.Protocol("unsupported"),
+		buildResource(t.Context(), "network-enforcer", "test"),
+	)
+	require.ErrorContains(t, err, "unsupported protocol")
+	require.Nil(t, logger)
+	require.Nil(t, provider)
 }
 
 func TestSetupExportsAllSignals(t *testing.T) {

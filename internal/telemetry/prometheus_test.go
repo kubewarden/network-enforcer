@@ -100,6 +100,32 @@ func TestSetupPrometheusOnly(t *testing.T) {
 	require.Equal(t, "network_enforcer_classic_total", families[0].GetName())
 }
 
+type recordingCollector struct {
+	collected bool
+}
+
+func (*recordingCollector) Describe(chan<- *prometheus.Desc) {}
+
+func (c *recordingCollector) Collect(chan<- prometheus.Metric) {
+	c.collected = true
+}
+
+func TestPrometheusRegistrationHelpers(t *testing.T) {
+	t.Parallel()
+	collector := &recordingCollector{}
+	capture := &capturingRegisterer{}
+	capture.MustRegister(collector)
+	require.Same(t, collector, capture.collector)
+	require.False(t, capture.Unregister(collector))
+
+	wrapped := newRegistrationCollector(collector)
+	descs := make(chan *prometheus.Desc, 1)
+	wrapped.Describe(descs)
+	require.Equal(t, wrapped.descriptor, <-descs)
+	wrapped.Collect(make(chan prometheus.Metric, 1))
+	require.True(t, collector.collected)
+}
+
 func TestSetupPrometheusRegistrationFailureKeepsPreviousExporter(t *testing.T) {
 	clearOTelEnv(t)
 	resetOTelGlobals(t)

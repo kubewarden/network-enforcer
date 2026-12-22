@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
@@ -120,9 +122,80 @@ func metricNames(values map[string]map[attribute.Set]int64) []string {
 func TestNilInstruments(t *testing.T) {
 	t.Parallel()
 	var i *metrics.Instruments
-	i.RecordFlow(t.Context(), types.ProviderIstio)
-	i.RecordDeny(t.Context(), types.ProviderCilium, securityv1alpha1.WorkloadNetworkPolicyModeMonitor)
-	i.RecordViolations(t.Context(), types.ProviderCalico, 3)
-	i.RecordProposal(t.Context(), securityv1alpha1.PolicyBackendKubernetes)
-	i.RecordDroppedLearningEvent(t.Context(), types.ProviderIstio)
+	ctx := t.Context()
+	invalid := types.Provider("unknown")
+	i.RecordFlow(ctx, types.ProviderIstio)
+	i.RecordDeny(ctx, types.ProviderCilium, securityv1alpha1.WorkloadNetworkPolicyModeMonitor)
+	i.RecordViolations(ctx, types.ProviderCalico, 3)
+	i.RecordProposal(ctx, securityv1alpha1.PolicyBackendKubernetes)
+	i.RecordDroppedLearningEvent(ctx, types.ProviderIstio)
+
+	instruments, _ := testInstruments(t, types.ProviderCalico, nil)
+	instruments.RecordFlow(ctx, invalid)
+	instruments.RecordDeny(ctx, invalid, securityv1alpha1.WorkloadNetworkPolicyModeMonitor)
+	instruments.RecordViolations(ctx, invalid, 1)
+	instruments.RecordProposal(ctx, securityv1alpha1.PolicyBackend("other"))
+	instruments.RecordDroppedLearningEvent(ctx, invalid)
+}
+
+func testInstruments(
+	t *testing.T,
+	provider types.Provider,
+	source metrics.LearnedEdgeSource,
+) (*metrics.Instruments, *sdkmetric.ManualReader) {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, meterProvider.Shutdown(context.Background())) })
+	instruments, err := metrics.New(meterProvider.Meter("test"), provider, source)
+	require.NoError(t, err)
+	return instruments, reader
+}
+
+type failingMeter struct {
+	metric.Meter
+
+	counterErr error
+	gaugeErr   error
+}
+
+func (m failingMeter) Int64Counter(
+	name string,
+	opts ...metric.Int64CounterOption,
+) (metric.Int64Counter, error) {
+	if m.counterErr != nil {
+		return nil, m.counterErr
+	}
+	return m.Meter.Int64Counter(name, opts...)
+}
+
+func (m failingMeter) Int64ObservableGauge(
+	name string,
+	opts ...metric.Int64ObservableGaugeOption,
+) (metric.Int64ObservableGauge, error) {
+	if m.gaugeErr != nil {
+		return nil, m.gaugeErr
+	}
+	return m.Meter.Int64ObservableGauge(name, opts...)
+}
+
+func TestInstrumentsCreationErrors(t *testing.T) {
+	t.Parallel()
+	base := metricnoop.NewMeterProvider().Meter("test")
+	counterErr := errors.New("counter failed")
+	_, err := metrics.New(
+		failingMeter{Meter: base, counterErr: counterErr},
+		types.ProviderIstio,
+		nil,
+	)
+	require.ErrorContains(t, err, "creating network_enforcer_flows_observed_total")
+	require.ErrorIs(t, err, counterErr)
+	gaugeErr := errors.New("gauge failed")
+	_, err = metrics.New(
+		failingMeter{Meter: base, gaugeErr: gaugeErr},
+		types.ProviderIstio,
+		nil,
+	)
+	require.ErrorContains(t, err, "creating network_enforcer_learned_edges")
+	require.ErrorIs(t, err, gaugeErr)
 }

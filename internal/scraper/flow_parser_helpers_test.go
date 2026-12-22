@@ -240,6 +240,7 @@ func TestUnattributedFlowViolationReachesStatusSync(t *testing.T) {
 	allowed := deniedEgressFlow("orphan", "peer")
 	allowed.GetFlow().Verdict = flowpb.Verdict_FORWARDED
 	s.handleFlow(t.Context(), allowed)
+	s.handleFlow(t.Context(), nil)
 	provider := attribute.String("provider", "cilium")
 	testutil.AssertCounter(t, reader, "network_enforcer_flows_observed_total", 4, provider)
 	testutil.AssertCounter(
@@ -251,6 +252,17 @@ func TestUnattributedFlowViolationReachesStatusSync(t *testing.T) {
 		attribute.String("action", "protect"),
 	)
 	testutil.AssertCounter(t, reader, "network_enforcer_learning_events_dropped_total", 2, provider)
+
+	dropBuffer := ringbuf.NewWithSize[violation.Observation](1)
+	dropScraper := NewCiliumScraper(CiliumScraperConfig{
+		Client:               cl,
+		Logger:               testutil.NewTestLogger(t),
+		ViolationBuffer:      dropBuffer,
+		Instruments:          instruments,
+		EnqueueLearningEvent: enqueue,
+	})
+	dropScraper.handleFlow(t.Context(), deniedEgressFlow("orphan", "peer"))
+	dropScraper.handleFlow(t.Context(), deniedEgressFlow("orphan", "peer"))
 
 	reg := startStatusSync(t, cl, buffer)
 

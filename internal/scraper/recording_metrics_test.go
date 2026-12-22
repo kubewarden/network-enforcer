@@ -26,7 +26,7 @@ func TestCalicoHandleFlowRecordsAggregateMessagesAndDenies(t *testing.T) {
 	srcPod, srcOwner := newLearningObjects("http-client-abc123-pod", "client", map[string]string{"app": "client"})
 	client := newLearningTestClient(t, pod, owner, srcPod, srcOwner)
 	instruments, reader := testutil.NewMetricInstruments(t, types.ProviderCalico)
-	buffer := ringbuf.New[violation.Observation]()
+	buffer := ringbuf.NewWithSize[violation.Observation](1)
 	enqueue := controller.NewLearningReconcilerWithMetrics(nil, client.Scheme(), nil, nil, nil, types.ProviderCalico, instruments).
 		GetEnqueueFunc()
 	for enqueue(types.LearningEvent{}) {
@@ -40,6 +40,7 @@ func TestCalicoHandleFlowRecordsAggregateMessagesAndDenies(t *testing.T) {
 	})
 	denied := calicoFlowResult(denyDstWorkloadKey())
 	s.handleFlow(t.Context(), denied)
+	s.handleFlow(t.Context(), denied)
 	pass := allowDstWorkloadKey()
 	pass.Action = pb.Action_Pass
 	s.handleFlow(t.Context(), calicoFlowResult(pass))
@@ -49,12 +50,12 @@ func TestCalicoHandleFlowRecordsAggregateMessagesAndDenies(t *testing.T) {
 	require.Len(t, observations, 1)
 	require.Equal(t, securityv1alpha1.PolicyBackendKubernetes, observations[0].Provider)
 	provider := attribute.String("provider", "calico")
-	testutil.AssertCounter(t, reader, "network_enforcer_flows_observed_total", 4, provider)
+	testutil.AssertCounter(t, reader, "network_enforcer_flows_observed_total", 5, provider)
 	testutil.AssertCounter(
 		t,
 		reader,
 		"network_enforcer_denies_total",
-		1,
+		2,
 		provider,
 		attribute.String("action", "protect"),
 	)

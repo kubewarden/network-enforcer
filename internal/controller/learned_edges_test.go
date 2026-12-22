@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -165,4 +167,102 @@ func TestCountLearnedEdgesBoundsWorkAndSize(t *testing.T) {
 	count, err := countLearnedEdges(t.Context(), reader, types.ProviderIstio, 4, 4)
 	require.NoError(t, err)
 	require.Equal(t, int64(4), count)
+}
+
+func TestCountLearnedEdgesErrors(t *testing.T) {
+	t.Parallel()
+	reader := fake.NewClientBuilder().WithScheme(newTestScheme()).Build()
+	_, err := CountLearnedEdges(t.Context(), reader, types.Provider("unknown"))
+	require.ErrorContains(t, err, "unsupported learned edge provider")
+	_, err = CountLearnedEdges(t.Context(), failingListReader{err: errors.New("list failed")}, types.ProviderCilium)
+	require.ErrorContains(t, err, "listing policy proposals")
+}
+
+type failingListReader struct {
+	client.Reader
+
+	err error
+}
+
+func (r failingListReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return r.err
+}
+
+func TestCountLearnedEdgesNilSpecsAndFallbacks(t *testing.T) {
+	t.Parallel()
+	nilKubernetes := edgeProposal("nil-kubernetes", networkingv1.PolicyTypeIngress, securityv1alpha1.PolicyBackendSpec{
+		Backend: securityv1alpha1.PolicyBackendKubernetes,
+	})
+	nilIstio := edgeProposal("nil-istio", networkingv1.PolicyTypeIngress, securityv1alpha1.PolicyBackendSpec{
+		Backend: securityv1alpha1.PolicyBackendIstio,
+	})
+	invalidCIDR := edgeProposal("invalid-cidr", networkingv1.PolicyTypeIngress, securityv1alpha1.PolicyBackendSpec{
+		Backend: securityv1alpha1.PolicyBackendKubernetes,
+		Kubernetes: &networkingv1.NetworkPolicySpec{Ingress: []networkingv1.NetworkPolicyIngressRule{{
+			From: []networkingv1.NetworkPolicyPeer{{
+				IPBlock: &networkingv1.IPBlock{CIDR: "not-a-cidr", Except: []string{"also-bad"}},
+			}},
+		}}},
+	})
+	istioPorts := edgeProposal("istio-ports", networkingv1.PolicyTypeIngress, securityv1alpha1.PolicyBackendSpec{
+		Backend: securityv1alpha1.PolicyBackendIstio,
+		Istio: &securityv1alpha1.IstioAuthorizationPolicySpec{Rules: []securityv1alpha1.IstioAuthorizationPolicyRule{{
+			To: []securityv1alpha1.IstioTo{{
+				Operation: securityv1alpha1.IstioOperation{Ports: []string{"80-90", "80-bad"}},
+			}},
+		}}},
+	})
+	reader := fake.NewClientBuilder().
+		WithScheme(newTestScheme()).
+		WithObjects(nilKubernetes, nilIstio, invalidCIDR, istioPorts).
+		Build()
+	assertEdgeCount(t, reader, types.ProviderCilium, 1)
+	assertEdgeCount(t, reader, types.ProviderIstio, 2)
+}
+
+func TestCountLearnedEdgesKubernetesLimitErrors(t *testing.T) {
+	t.Parallel()
+	peer := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
+	portValue := intstr.FromInt32(80)
+	port := networkingv1.NetworkPolicyPort{Port: &portValue}
+	cases := []struct {
+		name string
+		spec *networkingv1.NetworkPolicySpec
+	}{
+		{
+			name: "ingress without ports",
+			spec: &networkingv1.NetworkPolicySpec{Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{peer},
+			}}},
+		},
+		{
+			name: "ingress with ports",
+			spec: &networkingv1.NetworkPolicySpec{Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{peer}, Ports: []networkingv1.NetworkPolicyPort{port},
+			}}},
+		},
+		{
+			name: "egress",
+			spec: &networkingv1.NetworkPolicySpec{Egress: []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{peer},
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			direction := networkingv1.PolicyTypeIngress
+			if tc.name == "egress" {
+				direction = networkingv1.PolicyTypeEgress
+			}
+			proposal := edgeProposal("limited", direction, securityv1alpha1.PolicyBackendSpec{
+				Backend:    securityv1alpha1.PolicyBackendKubernetes,
+				Kubernetes: tc.spec,
+			})
+			reader := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(proposal).Build()
+			_, err := countLearnedEdges(t.Context(), reader, types.ProviderCilium, 0, 100)
+			require.ErrorContains(t, err, "normalizing proposal")
+			require.ErrorContains(t, err, "learned edge limit")
+		})
+	}
 }
