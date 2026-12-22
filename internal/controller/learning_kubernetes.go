@@ -84,7 +84,7 @@ func (r *LearningReconciler) reconcileKubernetesProposal(
 		return errors.New("multiple policies associated with the same proposal")
 	}
 
-	if _, err = controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
 		proposal.Spec.WorkloadTargetingSpec = workloadTargetingSpec(workload, direction)
 		proposal.Spec.Backend = securityv1alpha1.PolicyBackendKubernetes
 		if proposal.Spec.Kubernetes == nil {
@@ -107,8 +107,13 @@ func (r *LearningReconciler) reconcileKubernetesProposal(
 			return fmt.Errorf("unknown policy direction %q", direction)
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("create or update proposal %s/%s: %w", proposal.Namespace, proposal.Name, err)
+	}
+
+	if result == controllerutil.OperationResultCreated || result == controllerutil.OperationResultUpdated {
+		r.instruments.RecordProposal(ctx, proposal.Spec.Backend)
 	}
 
 	if err = r.setOwnerReference(ctx, proposal, workload); err != nil {

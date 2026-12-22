@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
@@ -34,7 +35,6 @@ const (
 	envOTLPProtocol         = "OTEL_EXPORTER_OTLP_PROTOCOL"
 	violationLoggerScope    = "network-enforcer"
 	rollbackShutdownTimeout = 5 * time.Second
-	shutdownSignalCount     = 3
 )
 
 type ShutdownFunc func(context.Context) error
@@ -42,7 +42,8 @@ type ShutdownFunc func(context.Context) error
 type Option func(*setupConfig)
 
 type setupConfig struct {
-	metricProducers []sdkmetric.Producer
+	metricProducers      []sdkmetric.Producer
+	prometheusRegisterer prometheus.Registerer
 }
 
 func WithMetricProducer(producer sdkmetric.Producer) Option {
@@ -64,40 +65,89 @@ func Setup(
 		propagation.Baggage{},
 	))
 
+	var config setupConfig
+	for _, opt := range opts {
+		opt(&config)
+	}
 	endpoint := os.Getenv(envOTLPEndpoint)
-	if endpoint == "" {
+	if endpoint == "" && config.prometheusRegisterer == nil {
 		return nil, tracenoop.NewTracerProvider(), func(context.Context) error { return nil }, nil
 	}
-	if err := otlp.ValidateEndpoint(endpoint); err != nil {
-		return nil, nil, nil, err
+	var protocol otlp.Protocol
+	if endpoint != "" {
+		if err := otlp.ValidateEndpoint(endpoint); err != nil {
+			return nil, nil, nil, err
+		}
+		var err error
+		if protocol, err = otlp.Parse(os.Getenv(envOTLPProtocol)); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	protocol, err := otlp.Parse(os.Getenv(envOTLPProtocol))
-	if err != nil {
-		return nil, nil, nil, err
-	}
+
 	res := buildResource(ctx, serviceName, serviceVersion)
+	meterOpts := []sdkmetric.Option{sdkmetric.WithResource(res)}
+	var shutdowns []ShutdownFunc
+	var promExporter sdkmetric.Reader
+	var unregister func()
+	if config.prometheusRegisterer != nil {
+		var err error
+		promExporter, unregister, err = newPrometheusReader(config.prometheusRegisterer)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		meterOpts = append(meterOpts, sdkmetric.WithReader(promExporter))
+	}
+
+	var logger otellog.Logger
+	var clientProvider trace.TracerProvider = tracenoop.NewTracerProvider()
+	if endpoint != "" {
+		signals, err := setupOTLP(ctx, protocol, res, config.metricProducers)
+		if err != nil {
+			if unregister != nil {
+				unregister()
+				err = rollback(err, promExporter.Shutdown)
+			}
+			return nil, nil, nil, err
+		}
+		logger, clientProvider = signals.logger, signals.clientProvider
+		meterOpts = append(meterOpts, sdkmetric.WithReader(signals.metricReader))
+		shutdowns = append(shutdowns, signals.logProvider.Shutdown, func(ctx context.Context) error {
+			return errors.Join(signals.tracerProvider.Shutdown(ctx), signals.clientProvider.Shutdown(ctx))
+		})
+		otel.SetTracerProvider(signals.tracerProvider)
+	}
+	meterProvider := sdkmetric.NewMeterProvider(meterOpts...)
+	otel.SetMeterProvider(meterProvider)
+	shutdowns = append(shutdowns, meterProvider.Shutdown)
+
+	return logger, clientProvider, newShutdown(unregister, shutdowns...), nil
+}
+
+type otlpSignals struct {
+	logger         otellog.Logger
+	logProvider    *sdklog.LoggerProvider
+	tracerProvider *sdktrace.TracerProvider
+	clientProvider *sdktrace.TracerProvider
+	metricReader   *sdkmetric.PeriodicReader
+}
+
+func setupOTLP(
+	ctx context.Context,
+	protocol otlp.Protocol,
+	res *resource.Resource,
+	producers []sdkmetric.Producer,
+) (*otlpSignals, error) {
 	traceExporter, err := newTraceExporter(ctx, protocol)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("creating OTLP trace exporter: %w", err)
+		return nil, fmt.Errorf("creating OTLP trace exporter: %w", err)
 	}
 	metricExporter, err := newMetricExporter(ctx, protocol)
 	if err != nil {
-		rollbackCtx, cancel := context.WithTimeout(context.Background(), rollbackShutdownTimeout)
-		defer cancel()
-		return nil, nil, nil, errors.Join(
-			fmt.Errorf("creating OTLP metric exporter: %w", err),
-			traceExporter.Shutdown(rollbackCtx),
-		)
+		return nil, rollback(fmt.Errorf("creating OTLP metric exporter: %w", err), traceExporter.Shutdown)
 	}
 	logger, logProvider, err := newLogProvider(ctx, protocol, res)
 	if err != nil {
-		rollbackCtx, cancel := context.WithTimeout(context.Background(), rollbackShutdownTimeout)
-		defer cancel()
-		return nil, nil, nil, errors.Join(
-			err,
-			traceExporter.Shutdown(rollbackCtx),
-			metricExporter.Shutdown(rollbackCtx),
-		)
+		return nil, rollback(err, traceExporter.Shutdown, metricExporter.Shutdown)
 	}
 	spanProcessor := sdktrace.NewBatchSpanProcessor(traceExporter)
 	tracerProvider := sdktrace.NewTracerProvider(
@@ -109,14 +159,23 @@ func Setup(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
 	)
-	meterProvider := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter, metricReaderOptions(opts)...)),
-		sdkmetric.WithResource(res),
-	)
-	otel.SetTracerProvider(tracerProvider)
-	otel.SetMeterProvider(meterProvider)
+	readerOpts := make([]sdkmetric.PeriodicReaderOption, 0, len(producers))
+	for _, producer := range producers {
+		readerOpts = append(readerOpts, sdkmetric.WithProducer(producer))
+	}
+	return &otlpSignals{
+		logger:         logger,
+		logProvider:    logProvider,
+		tracerProvider: tracerProvider,
+		clientProvider: clientProvider,
+		metricReader:   sdkmetric.NewPeriodicReader(metricExporter, readerOpts...),
+	}, nil
+}
 
-	return logger, clientProvider, newShutdown(logProvider, tracerProvider, clientProvider, meterProvider), nil
+func rollback(err error, shutdowns ...ShutdownFunc) error {
+	ctx, cancel := context.WithTimeout(context.Background(), rollbackShutdownTimeout)
+	defer cancel()
+	return errors.Join(err, newShutdown(nil, shutdowns...)(ctx))
 }
 
 func newTraceExporter(ctx context.Context, protocol otlp.Protocol) (sdktrace.SpanExporter, error) {
@@ -133,24 +192,7 @@ func newMetricExporter(ctx context.Context, protocol otlp.Protocol) (sdkmetric.E
 	return otlpmetricgrpc.New(ctx)
 }
 
-func metricReaderOptions(opts []Option) []sdkmetric.PeriodicReaderOption {
-	var config setupConfig
-	for _, opt := range opts {
-		opt(&config)
-	}
-	readerOpts := make([]sdkmetric.PeriodicReaderOption, 0, len(config.metricProducers))
-	for _, producer := range config.metricProducers {
-		readerOpts = append(readerOpts, sdkmetric.WithProducer(producer))
-	}
-	return readerOpts
-}
-
-func newShutdown(
-	logProvider *sdklog.LoggerProvider,
-	tracerProvider *sdktrace.TracerProvider,
-	clientProvider *sdktrace.TracerProvider,
-	meterProvider *sdkmetric.MeterProvider,
-) ShutdownFunc {
+func newShutdown(unregister func(), shutdowns ...ShutdownFunc) ShutdownFunc {
 	var once sync.Once
 	var shutdownErr error
 	done := make(chan struct{})
@@ -158,15 +200,16 @@ func newShutdown(
 		once.Do(func() {
 			go func() {
 				defer close(done)
+				if unregister != nil {
+					unregister()
+				}
 				var wg sync.WaitGroup
-				var errs [shutdownSignalCount]error
-				wg.Go(func() { errs[0] = logProvider.Shutdown(ctx) })
-				wg.Go(func() {
-					errs[1] = errors.Join(tracerProvider.Shutdown(ctx), clientProvider.Shutdown(ctx))
-				})
-				wg.Go(func() { errs[2] = meterProvider.Shutdown(ctx) })
+				errs := make([]error, len(shutdowns))
+				for i, shutdown := range shutdowns {
+					wg.Go(func() { errs[i] = shutdown(ctx) })
+				}
 				wg.Wait()
-				shutdownErr = errors.Join(errs[:]...)
+				shutdownErr = errors.Join(errs...)
 			}()
 		})
 		select {

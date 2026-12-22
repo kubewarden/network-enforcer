@@ -8,6 +8,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -22,6 +23,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	nettestutil "github.com/kubewarden/network-enforcer/internal/testutil"
+	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
 )
@@ -661,6 +664,9 @@ func TestSyncClearsViolationsWithNoNewScrapedViolations(t *testing.T) {
 		Build()
 
 	sync := newTestWorkloadNetworkStatusSync(fakeClient)
+	instruments, reader := nettestutil.NewMetricInstruments(t, enforcertypes.ProviderCalico)
+	sync.provider, sync.instruments = enforcertypes.ProviderCalico, instruments
+	provider := attribute.String("provider", "calico")
 
 	require.NoError(t, sync.sync(t.Context()))
 
@@ -680,6 +686,16 @@ func TestSyncClearsViolationsWithNoNewScrapedViolations(t *testing.T) {
 		"ActiveViolationCount should be 0 after clearing")
 	require.Empty(t, updatedWNP.Status.Violations,
 		"Violations should be empty — the matching rule cleared it")
+	nettestutil.AssertCounter(t, reader, "network_enforcer_violations_recorded_total", 0, provider)
+
+	allowed := observationOf(wnp.Status.Violations[0])
+	require.NoError(
+		t,
+		sync.processWorkloadNetworkPolicy(t.Context(), &updatedWNP, []securityv1alpha1.ViolationRecord{allowed}),
+	)
+	nettestutil.AssertCounter(t, reader, "network_enforcer_violations_recorded_total", 1, provider)
+	require.NoError(t, fakeClient.Get(t.Context(), wnp.NamespacedName(), &updatedWNP))
+	require.Zero(t, updatedWNP.Status.ActiveViolationCount)
 }
 
 // TestTwoPhasePatchConflict simulates a scenario where an annotation is

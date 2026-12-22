@@ -15,8 +15,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
+	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 )
 
@@ -26,6 +28,7 @@ type CiliumScraperConfig struct {
 	Logger               *slog.Logger
 	Endpoint             string
 	EnqueueLearningEvent LearningEnqueueFunc
+	Instruments          *metrics.Instruments
 	ViolationOtelLogger  otellog.Logger
 	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
 	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
@@ -129,32 +132,35 @@ func (s *CiliumScraper) stream(ctx context.Context, successfulConnection *bool) 
 			return fmt.Errorf("error receiving flow from Hubble: %w", recvErr)
 		}
 		*successfulConnection = true
-		dumpFlow(ctx, s.Logger, s.FlowDumperBuffer, flow)
-		result := s.processFlow(ctx, flow)
-		switch result.outcome {
-		case processFlowOutcomeSkip:
-			// nothing; continue
-		case processFlowOutcomeError:
-			s.Logger.ErrorContext(ctx, "Failed to process flow",
-				"flow", flow,
-				"error", result.err,
-			)
-		case processFlowOutcomeEnqueue:
-			if !s.EnqueueLearningEvent(result.event) {
-				// todo!: we can consider some rate limiting here
-				s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
-			}
-		case processFlowOutcomeViolation:
-			s.Logger.InfoContext(ctx, "Received violation", "violation", result.observation)
-			violation.EmitOtelLog(ctx, s.ViolationOtelLogger, result.observation)
-			if dropped := s.ViolationBuffer.Record(result.observation); dropped {
-				s.Logger.WarnContext(ctx, "Violation buffer is full, dropped the oldest violation")
-			}
-		default:
-			s.Logger.ErrorContext(ctx, "Failed to process flow",
-				"flow", flow,
-				"error", "unknown flow outcome",
-			)
+		s.handleFlow(ctx, flow)
+	}
+}
+
+func (s *CiliumScraper) handleFlow(ctx context.Context, flow *hubbleObserver.GetFlowsResponse) {
+	dumpFlow(ctx, s.Logger, s.FlowDumperBuffer, flow)
+	result := s.processFlow(ctx, flow)
+	switch result.outcome {
+	case processFlowOutcomeSkip:
+	case processFlowOutcomeError:
+		s.Logger.ErrorContext(ctx, "Failed to process flow",
+			"flow", flow,
+			"error", result.err,
+		)
+	case processFlowOutcomeEnqueue:
+		if s.EnqueueLearningEvent != nil && !s.EnqueueLearningEvent(result.event) {
+			s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
 		}
+	case processFlowOutcomeViolation:
+		s.Logger.InfoContext(ctx, "Received violation", "violation", result.observation)
+		s.Instruments.RecordDeny(ctx, types.ProviderCilium, result.observation.Action)
+		violation.EmitOtelLog(ctx, s.ViolationOtelLogger, result.observation)
+		if dropped := s.ViolationBuffer.Record(result.observation); dropped {
+			s.Logger.WarnContext(ctx, "Violation buffer is full, dropped the oldest violation")
+		}
+	default:
+		s.Logger.ErrorContext(ctx, "Failed to process flow",
+			"flow", flow,
+			"error", "unknown flow outcome",
+		)
 	}
 }

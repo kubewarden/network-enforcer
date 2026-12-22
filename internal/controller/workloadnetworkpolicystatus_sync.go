@@ -21,7 +21,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/types/loglevel"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
@@ -51,7 +53,9 @@ type WorkloadNetworkPolicyStatusSync struct {
 	violationBuffer *ringbuf.Buffer[violation.Observation]
 	// metrics counts unattributed violations and attribution disagreements;
 	// nil disables counting.
-	metrics *attributionMetrics
+	metrics     *attributionMetrics
+	provider    enforcertypes.Provider
+	instruments *metrics.Instruments
 }
 
 type WorkloadNetworkPolicyStatusSyncConfig struct {
@@ -62,6 +66,8 @@ type WorkloadNetworkPolicyStatusSyncConfig struct {
 	// MetricsRegisterer registers the violation attribution counters; nil
 	// disables them.
 	MetricsRegisterer prometheus.Registerer
+	Provider          enforcertypes.Provider
+	Instruments       *metrics.Instruments
 }
 
 func NewWorkloadNetworkPolicyStatusSync(
@@ -88,6 +94,8 @@ func NewWorkloadNetworkPolicyStatusSync(
 		eventLogger:     config.EventLogger,
 		violationBuffer: config.ViolationBuffer,
 		metrics:         m,
+		provider:        config.Provider,
+		instruments:     config.Instruments,
 	}, nil
 }
 
@@ -534,6 +542,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		break
 	}
 
+	r.instruments.RecordViolations(ctx, r.provider, int64(len(violations)))
 	r.logger.V(loglevel.VerbosityDebug).Info("Updated WorkloadNetworkPolicy status",
 		"policy", key,
 		"violations", len(violations),

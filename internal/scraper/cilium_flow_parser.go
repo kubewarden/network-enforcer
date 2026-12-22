@@ -291,6 +291,7 @@ func (s *CiliumScraper) processFlow(
 		if flowResponse == nil {
 			return processFlowError(errors.New("found nil response flow"))
 		}
+		s.Instruments.RecordFlow(ctx, types.ProviderCilium)
 		return resolveParsedFlow(
 			ctx,
 			s.resolve,

@@ -21,7 +21,7 @@ func (r *LearningReconciler) updateProposal(
 	// Istio Ambient L4 authorization is enforced on the receiving side,
 	// so learning always targets the ingress proposal.
 	proposal := getProposalMetadata(evt.Dest, networkingv1.PolicyTypeIngress)
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
 		proposal.Spec.WorkloadTargetingSpec = workloadTargetingSpec(evt.Dest, networkingv1.PolicyTypeIngress)
 		// Populate the Istio backend only when creating the resource the first time.
 		if proposal.Spec.Istio == nil {
@@ -33,11 +33,16 @@ func (r *LearningReconciler) updateProposal(
 
 		upsertIstioLearnedRule(proposal.Spec.Istio, evt.Source.Identity, strconv.FormatInt(int64(evt.DstPort), 10))
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("create or update proposal %s/%s: %w", proposal.Namespace, proposal.Name, err)
 	}
 
-	if err := r.setOwnerReference(ctx, proposal, evt.Dest); err != nil {
+	if result == controllerutil.OperationResultCreated || result == controllerutil.OperationResultUpdated {
+		r.instruments.RecordProposal(ctx, proposal.Spec.Backend)
+	}
+
+	if err = r.setOwnerReference(ctx, proposal, evt.Dest); err != nil {
 		return fmt.Errorf("setting owner reference on proposal %s/%s: %w", proposal.Namespace, proposal.Name, err)
 	}
 	return nil
