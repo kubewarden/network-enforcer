@@ -295,6 +295,12 @@ environment variables change this behavior:
 - `E2E_NO_REBUILD=true`: do not rebuild the controller image.
 - `E2E_DEPENDENCIES=none`: do not install the provider and cert-manager. Use
   this with an existing cluster that already has them.
+- `CONTAINER_TOOL=podman`: build the images and create the kind cluster with
+  Podman instead of Docker (the default on RHEL, Oracle Linux and SUSE). Make
+  also sets `KIND_EXPERIMENTAL_PROVIDER=podman` for you.
+- `E2E_PREFLIGHT_SKIP=true`: skip `make e2e-preflight`, which `test-e2e` runs
+  first. It checks the container tool, cgroup v2, inotify limits, SELinux and
+  kernel modules, and prints the fix for each problem.
 
 CAUTION: Run the e2e tests against a dedicated kind cluster. The tests
 install and remove cluster-wide components.
