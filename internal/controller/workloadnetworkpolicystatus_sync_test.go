@@ -1,13 +1,18 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -16,12 +21,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
+	nettestutil "github.com/kubewarden/network-enforcer/internal/testutil"
+	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
 )
@@ -351,7 +359,7 @@ func TestAttributeViolation(t *testing.T) {
 			})
 
 			m := newAttributionMetrics()
-			r := &WorkloadNetworkPolicyStatusSync{Client: c, logger: ctrl.Log.WithName("test"), metrics: m}
+			r := &WorkloadNetworkPolicyStatusSync{Client: c, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 			gotKey, gotReason := r.attributeViolation(t.Context(), tt.obs, fx.ownedIndex, fx.wnpByKey, duplicates)
 
@@ -382,7 +390,7 @@ func TestCorrelateViolationsToWNPs(t *testing.T) {
 
 	fx := newAttributionFixture(t)
 	m := newAttributionMetrics()
-	r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: ctrl.Log.WithName("test"), metrics: m}
+	r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 	egress := networkingv1.PolicyTypeEgress
 	frontend, backend := deploymentRef("frontend"), deploymentRef("backend")
@@ -443,7 +451,7 @@ func TestAttributeViolationOffClusterEgressPeer(t *testing.T) {
 			t.Parallel()
 			fx := newAttributionFixture(t)
 			m := newAttributionMetrics()
-			r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: ctrl.Log.WithName("test"), metrics: m}
+			r := &WorkloadNetworkPolicyStatusSync{Client: fx.client, logger: slog.New(slog.DiscardHandler), metrics: m}
 
 			result := r.correlateViolationsToWNPs(
 				t.Context(), []violation.Observation{tt.obs}, fx.ownedIndex, fx.wnpByKey,
@@ -481,7 +489,7 @@ func TestProcessWorkloadNetworkPolicy_TwoPhasePatch(t *testing.T) {
 	sync := &WorkloadNetworkPolicyStatusSync{
 		Client:         fakeClient,
 		updateInterval: time.Hour,
-		logger:         ctrl.Log.WithName("test"),
+		logger:         slog.New(slog.DiscardHandler),
 	}
 
 	violations := []securityv1alpha1.ViolationRecord{
@@ -585,11 +593,46 @@ func TestSyncCountsUnattributedWhenNoWNPs(t *testing.T) {
 		string(obs.Provider), string(obs.Direction), unattributedReasonNoTargetPolicy)), 0)
 }
 
+// TestSyncLogsCarryTraceContext verifies that the sync loop sends the span context to the log handler.
+func TestSyncLogsCarryTraceContext(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := slog.New(telemetry.NewTraceContextHandler(
+		slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	))
+	statusSync, err := NewWorkloadNetworkPolicyStatusSync(
+		fake.NewClientBuilder().WithScheme(newTestScheme()).Build(),
+		nil,
+		logger,
+		&WorkloadNetworkPolicyStatusSyncConfig{
+			UpdateInterval:  time.Hour,
+			ViolationBuffer: ringbuf.New[violation.Observation](),
+		},
+	)
+	require.NoError(t, err)
+
+	tracerProvider := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tracerProvider.Shutdown(context.Background()) })
+	ctx, span := tracerProvider.Tracer("test").Start(t.Context(), "status-sync")
+	defer span.End()
+
+	require.NoError(t, statusSync.sync(ctx))
+
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &record))
+	require.Equal(t, "No WorkloadNetworkPolicies found, skipping status update", record["msg"])
+	require.Equal(t, "WorkloadNetworkPolicyStatusSync", record["logger"])
+	require.Equal(t, span.SpanContext().TraceID().String(), record["trace_id"])
+	require.Equal(t, span.SpanContext().SpanID().String(), record["span_id"])
+}
+
 // TestNewWorkloadNetworkPolicyStatusSync validates config.
 func TestNewWorkloadNetworkPolicyStatusSync(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, &WorkloadNetworkPolicyStatusSyncConfig{
+	logger := slog.New(slog.DiscardHandler)
+	_, err := NewWorkloadNetworkPolicyStatusSync(nil, nil, logger, &WorkloadNetworkPolicyStatusSyncConfig{
 		UpdateInterval: 0,
 	})
 	require.Error(t, err)
@@ -661,6 +704,9 @@ func TestSyncClearsViolationsWithNoNewScrapedViolations(t *testing.T) {
 		Build()
 
 	sync := newTestWorkloadNetworkStatusSync(fakeClient)
+	instruments, reader := nettestutil.NewMetricInstruments(t, enforcertypes.ProviderCalico)
+	sync.provider, sync.instruments = enforcertypes.ProviderCalico, instruments
+	provider := attribute.String("provider", "calico")
 
 	require.NoError(t, sync.sync(t.Context()))
 
@@ -680,6 +726,16 @@ func TestSyncClearsViolationsWithNoNewScrapedViolations(t *testing.T) {
 		"ActiveViolationCount should be 0 after clearing")
 	require.Empty(t, updatedWNP.Status.Violations,
 		"Violations should be empty — the matching rule cleared it")
+	nettestutil.AssertCounter(t, reader, "network_enforcer_violations_recorded_total", 0, provider)
+
+	allowed := observationOf(wnp.Status.Violations[0])
+	require.NoError(
+		t,
+		sync.processWorkloadNetworkPolicy(t.Context(), &updatedWNP, []securityv1alpha1.ViolationRecord{allowed}),
+	)
+	nettestutil.AssertCounter(t, reader, "network_enforcer_violations_recorded_total", 1, provider)
+	require.NoError(t, fakeClient.Get(t.Context(), wnp.NamespacedName(), &updatedWNP))
+	require.Zero(t, updatedWNP.Status.ActiveViolationCount)
 }
 
 // TestTwoPhasePatchConflict simulates a scenario where an annotation is

@@ -10,7 +10,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/types"
@@ -77,14 +76,14 @@ func (r *LearningReconciler) reconcileKubernetesProposal(
 			return nil
 		}
 		if err = r.evaluateMonitorViolation(ctx, policy, workload, peer, protocol, direction, dstPort); err != nil {
-			log.FromContext(ctx).Info("Failed to evaluate monitor violation", "msg", err.Error())
+			loggerFromContext(ctx).Info("Failed to evaluate monitor violation", "msg", err.Error())
 		}
 		return nil
 	default:
 		return errors.New("multiple policies associated with the same proposal")
 	}
 
-	if _, err = controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, proposal, func() error {
 		proposal.Spec.WorkloadTargetingSpec = workloadTargetingSpec(workload, direction)
 		proposal.Spec.Backend = securityv1alpha1.PolicyBackendKubernetes
 		if proposal.Spec.Kubernetes == nil {
@@ -107,8 +106,13 @@ func (r *LearningReconciler) reconcileKubernetesProposal(
 			return fmt.Errorf("unknown policy direction %q", direction)
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("create or update proposal %s/%s: %w", proposal.Namespace, proposal.Name, err)
+	}
+
+	if result == controllerutil.OperationResultCreated || result == controllerutil.OperationResultUpdated {
+		r.instruments.RecordProposal(ctx, proposal.Spec.Backend)
 	}
 
 	if err = r.setOwnerReference(ctx, proposal, workload); err != nil {

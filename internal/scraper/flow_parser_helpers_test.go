@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"reflect"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	hubbleObserver "github.com/cilium/cilium/api/v1/observer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -23,6 +26,7 @@ import (
 	"github.com/kubewarden/network-enforcer/internal/controller"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/testutil"
+	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
 )
@@ -210,17 +214,56 @@ func TestUnattributedFlowViolationReachesStatusSync(t *testing.T) {
 		).
 		Build()
 
-	s := NewCiliumScraper(CiliumScraperConfig{Client: cl, Logger: testutil.NewTestLogger(t)})
-	buffer := ringbuf.New[violation.Observation]()
-
-	for _, subject := range []string{"orphan", "dup"} {
-		result := s.processFlow(t.Context(), deniedEgressFlow(subject, "peer"))
-		require.Equal(t, processFlowOutcomeViolation, result.outcome, "subject %s", subject)
-		require.Empty(t, result.observation.DenyingPolicyName, "subject %s", subject)
-		// Mirrors the scraper loop, which emits the OTel log and buffers every
-		// processFlowOutcomeViolation.
-		buffer.Record(result.observation)
+	instruments, reader := testutil.NewMetricInstruments(t, types.ProviderCilium)
+	enqueue := controller.NewLearningReconcilerWithMetrics(nil, scheme, nil, nil, nil, types.ProviderCilium, instruments).
+		GetEnqueueFunc()
+	for enqueue(types.LearningEvent{}) {
 	}
+	buffer := ringbuf.New[violation.Observation]()
+	s := NewCiliumScraper(CiliumScraperConfig{
+		Client:               cl,
+		Logger:               testutil.NewTestLogger(t),
+		ViolationBuffer:      buffer,
+		Instruments:          instruments,
+		EnqueueLearningEvent: enqueue,
+	})
+	for _, subject := range []string{"orphan", "dup"} {
+		s.handleFlow(t.Context(), deniedEgressFlow(subject, "peer"))
+	}
+	s.handleFlow(
+		t.Context(),
+		&hubbleObserver.GetFlowsResponse{ResponseTypes: &hubbleObserver.GetFlowsResponse_NodeStatus{}},
+	)
+	s.handleFlow(t.Context(), flowResponse(&flowpb.Flow{IsReply: wrapperspb.Bool(true)}))
+	s.handleFlow(t.Context(), &hubbleObserver.GetFlowsResponse{
+		ResponseTypes: &hubbleObserver.GetFlowsResponse_LostEvents{LostEvents: &flowpb.LostEvent{}},
+	})
+	allowed := deniedEgressFlow("orphan", "peer")
+	allowed.GetFlow().Verdict = flowpb.Verdict_FORWARDED
+	s.handleFlow(t.Context(), allowed)
+	s.handleFlow(t.Context(), nil)
+	provider := attribute.String("provider", "cilium")
+	testutil.AssertCounter(t, reader, "network_enforcer_flows_observed_total", 4, provider)
+	testutil.AssertCounter(
+		t,
+		reader,
+		"network_enforcer_denies_total",
+		2,
+		provider,
+		attribute.String("action", "protect"),
+	)
+	testutil.AssertCounter(t, reader, "network_enforcer_learning_events_dropped_total", 2, provider)
+
+	dropBuffer := ringbuf.NewWithSize[violation.Observation](1)
+	dropScraper := NewCiliumScraper(CiliumScraperConfig{
+		Client:               cl,
+		Logger:               testutil.NewTestLogger(t),
+		ViolationBuffer:      dropBuffer,
+		Instruments:          instruments,
+		EnqueueLearningEvent: enqueue,
+	})
+	dropScraper.handleFlow(t.Context(), deniedEgressFlow("orphan", "peer"))
+	dropScraper.handleFlow(t.Context(), deniedEgressFlow("orphan", "peer"))
 
 	reg := startStatusSync(t, cl, buffer)
 
@@ -314,6 +357,7 @@ func startStatusSync(
 	sync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		cl,
 		cl,
+		slog.New(slog.DiscardHandler),
 		&controller.WorkloadNetworkPolicyStatusSyncConfig{
 			UpdateInterval:    10 * time.Millisecond,
 			ViolationBuffer:   buffer,

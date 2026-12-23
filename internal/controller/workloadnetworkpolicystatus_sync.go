@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
@@ -17,12 +17,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
-	"github.com/kubewarden/network-enforcer/internal/types/loglevel"
+	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
 )
@@ -47,11 +47,13 @@ type WorkloadNetworkPolicyStatusSync struct {
 
 	updateInterval  time.Duration
 	eventLogger     otellog.Logger
-	logger          logr.Logger
+	logger          *slog.Logger
 	violationBuffer *ringbuf.Buffer[violation.Observation]
 	// metrics counts unattributed violations and attribution disagreements;
 	// nil disables counting.
-	metrics *attributionMetrics
+	metrics     *attributionMetrics
+	provider    enforcertypes.Provider
+	instruments *metrics.Instruments
 }
 
 type WorkloadNetworkPolicyStatusSyncConfig struct {
@@ -62,11 +64,14 @@ type WorkloadNetworkPolicyStatusSyncConfig struct {
 	// MetricsRegisterer registers the violation attribution counters; nil
 	// disables them.
 	MetricsRegisterer prometheus.Registerer
+	Provider          enforcertypes.Provider
+	Instruments       *metrics.Instruments
 }
 
 func NewWorkloadNetworkPolicyStatusSync(
 	c client.Client,
 	apiReader client.Reader,
+	logger *slog.Logger,
 	config *WorkloadNetworkPolicyStatusSyncConfig,
 ) (*WorkloadNetworkPolicyStatusSync, error) {
 	if config.UpdateInterval <= 0 {
@@ -86,25 +91,27 @@ func NewWorkloadNetworkPolicyStatusSync(
 		APIReader:       apiReader,
 		updateInterval:  config.UpdateInterval,
 		eventLogger:     config.EventLogger,
+		logger:          logger.With("logger", "WorkloadNetworkPolicyStatusSync"),
 		violationBuffer: config.ViolationBuffer,
 		metrics:         m,
+		provider:        config.Provider,
+		instruments:     config.Instruments,
 	}, nil
 }
 
 // Start implements manager.Runnable. Runs the periodic sync loop.
 func (r *WorkloadNetworkPolicyStatusSync) Start(ctx context.Context) error {
-	r.logger = log.FromContext(ctx).WithName("WorkloadNetworkPolicyStatusSync")
 	interval := r.updateInterval
-	r.logger.Info("Starting with", "interval", interval.String())
+	r.logger.InfoContext(ctx, "Starting with", "interval", interval.String())
 
 	for {
 		select {
 		case <-ctx.Done():
-			r.logger.Info("Closing")
+			r.logger.InfoContext(ctx, "Closing")
 			return nil
 		case <-time.After(interval):
 			if err := r.sync(ctx); err != nil {
-				r.logger.Error(err, "Failed to sync")
+				r.logger.ErrorContext(ctx, "Failed to sync", "err", err)
 			}
 		}
 	}
@@ -140,7 +147,7 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	violationsByWNP := r.correlateViolationsToWNPs(ctx, observations, ownedIndex, wnpByKey, duplicates)
 
 	if len(wnpByKey) == 0 {
-		r.logger.V(loglevel.VerbosityDebug).Info("No WorkloadNetworkPolicies found, skipping status update")
+		r.logger.DebugContext(ctx, "No WorkloadNetworkPolicies found, skipping status update")
 		return nil
 	}
 
@@ -148,8 +155,8 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	// those without still get clearAllowedViolations + acknowledgeViolationsFromAnnotations.
 	for key, wnp := range wnpByKey {
 		if err = r.processWorkloadNetworkPolicy(ctx, wnp, violationsByWNP[key]); err != nil {
-			r.logger.Error(err, "Failed to process WorkloadNetworkPolicy",
-				"policy", key)
+			r.logger.ErrorContext(ctx, "Failed to process WorkloadNetworkPolicy",
+				"err", err, "policy", key)
 		}
 	}
 
@@ -220,7 +227,7 @@ func (r *WorkloadNetworkPolicyStatusSync) correlateViolationsToWNPs(
 		wnpKey, reason := r.attributeViolation(ctx, obs, ownedIndex, wnpByKey, duplicates)
 		if reason != "" {
 			r.metrics.recordUnattributed(obs, reason)
-			r.logger.V(loglevel.VerbosityDebug).Info("Could not attribute violation to a WorkloadNetworkPolicy",
+			r.logger.DebugContext(ctx, "Could not attribute violation to a WorkloadNetworkPolicy",
 				"reason", reason,
 				"direction", obs.Direction,
 				"source", obs.Source,
@@ -292,7 +299,8 @@ func (r *WorkloadNetworkPolicyStatusSync) attributeViolation(
 	case errors.Is(err, workload.ErrDuplicateTarget):
 		return types.NamespacedName{}, unattributedReasonDuplicateTargetPolicy
 	case err != nil:
-		r.logger.Error(err, "Failed to look up WorkloadNetworkPolicy by targetRef", "subject", subject)
+		r.logger.ErrorContext(ctx, "Failed to look up WorkloadNetworkPolicy by targetRef",
+			"err", err, "subject", subject)
 		return types.NamespacedName{}, unattributedReasonLookupFailed
 	}
 
@@ -319,7 +327,7 @@ func (r *WorkloadNetworkPolicyStatusSync) attributeReportedPolicy(
 		reportedWNP.Spec.TargetRef.Name == subject.OwnerName
 	if !targetsSubject {
 		r.metrics.recordDisagreement(obs)
-		r.logger.Info("Reported policy is owned by a WorkloadNetworkPolicy targeting another workload, "+
+		r.logger.InfoContext(ctx, "Reported policy is owned by a WorkloadNetworkPolicy targeting another workload, "+
 			"attributing violation to the subject; pod selectors likely overlap",
 			"reportedPolicyNamespace", obs.DenyingPolicyNamespace,
 			"reportedPolicyName", obs.DenyingPolicyName,
@@ -333,7 +341,8 @@ func (r *WorkloadNetworkPolicyStatusSync) attributeReportedPolicy(
 
 	duplicated, err := r.targetDuplicated(ctx, subject, obs.Direction)
 	if err != nil {
-		r.logger.Error(err, "Failed to verify WorkloadNetworkPolicy uniqueness", "subject", subject)
+		r.logger.ErrorContext(ctx, "Failed to verify WorkloadNetworkPolicy uniqueness",
+			"err", err, "subject", subject)
 		return types.NamespacedName{}, unattributedReasonLookupFailed, true
 	}
 	if duplicated {
@@ -443,7 +452,7 @@ func (r *WorkloadNetworkPolicyStatusSync) reportedOwningWNP(
 		var ap istiosecurityv1.AuthorizationPolicy
 		wnp, ok := wnpByKey[reported]
 		if !ok || r.Get(ctx, reported, &ap) != nil || !metav1.IsControlledBy(&ap, wnp) {
-			r.logger.V(loglevel.VerbosityDebug).Info(
+			r.logger.DebugContext(ctx,
 				"Reported AuthorizationPolicy is not managed by a WorkloadNetworkPolicy",
 				"reportedPolicy", reported.String())
 			return nil, false
@@ -455,7 +464,7 @@ func (r *WorkloadNetworkPolicyStatusSync) reportedOwningWNP(
 	// a known WNP controls it, and attribute to that owner.
 	if owner, found := ownedIndex[reported]; found {
 		if owner == nil {
-			r.logger.V(loglevel.VerbosityDebug).Info(
+			r.logger.DebugContext(ctx,
 				"Reported NetworkPolicy is not managed by a WorkloadNetworkPolicy",
 				"reportedPolicy", reported.String())
 			return nil, false
@@ -468,7 +477,7 @@ func (r *WorkloadNetworkPolicyStatusSync) reportedOwningWNP(
 	if wnp, ok := wnpByKey[reported]; ok {
 		return wnp, true
 	}
-	r.logger.V(loglevel.VerbosityDebug).Info(
+	r.logger.DebugContext(ctx,
 		"Reported policy is not managed by a WorkloadNetworkPolicy",
 		"reportedPolicy", reported.String())
 	return nil, false
@@ -498,12 +507,12 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 			return err
 		}
 		if !found {
-			r.logger.V(loglevel.VerbosityDebug).Info(
+			r.logger.DebugContext(ctx,
 				"WorkloadNetworkPolicy no longer exists, dropping its observations", "policy", key)
 			return nil
 		}
 		if current.UID != wnp.UID {
-			r.logger.V(loglevel.VerbosityDebug).Info(
+			r.logger.DebugContext(ctx,
 				"WorkloadNetworkPolicy was recreated, dropping observations attributed to the previous object",
 				"policy", key, "listedUID", wnp.UID, "currentUID", current.UID)
 			return nil
@@ -523,7 +532,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 			if !apierrors.IsConflict(err) || attempt == maxStatusPatchAttempts {
 				return fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w", key, err)
 			}
-			r.logger.V(loglevel.VerbosityDebug).Info(
+			r.logger.DebugContext(ctx,
 				"WorkloadNetworkPolicy status changed concurrently, retrying from a fresh read",
 				"policy", key, "attempt", attempt)
 			continue
@@ -534,7 +543,8 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		break
 	}
 
-	r.logger.V(loglevel.VerbosityDebug).Info("Updated WorkloadNetworkPolicy status",
+	r.instruments.RecordViolations(ctx, r.provider, int64(len(violations)))
+	r.logger.DebugContext(ctx, "Updated WorkloadNetworkPolicy status",
 		"policy", key,
 		"violations", len(violations),
 		"acknowledged", len(acknowledged),

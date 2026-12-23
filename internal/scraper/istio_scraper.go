@@ -21,6 +21,7 @@ import (
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/istio"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
@@ -43,6 +44,7 @@ type IstioScraperConfig struct {
 	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
 	EnqueueLearningEvent LearningEnqueueFunc
 	Logger               *slog.Logger
+	Instruments          *metrics.Instruments
 	ViolationOtelLogger  otellog.Logger
 	Enricher             *istio.Enricher
 	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
@@ -97,16 +99,18 @@ func (s *IstioScraper) processEvent(ctx context.Context, event *agentv1.Event) {
 
 	switch kind := event.GetKind().(type) {
 	case *agentv1.Event_Learn:
-		if kind.Learn == nil {
+		if kind == nil || kind.Learn == nil {
 			s.Logger.WarnContext(ctx, "Skipping Istio learning event with empty payload")
 			return
 		}
+		s.Instruments.RecordFlow(ctx, types.ProviderIstio)
 		s.enqueueLearningEvent(ctx, kind.Learn)
 	case *agentv1.Event_Policy:
-		if kind.Policy == nil {
+		if kind == nil || kind.Policy == nil {
 			s.Logger.WarnContext(ctx, "Skipping Istio policy event with empty payload")
 			return
 		}
+		s.Instruments.RecordFlow(ctx, types.ProviderIstio)
 		if kind.Policy.GetMode() != agentv1.PolicyMode_POLICY_MODE_MONITOR &&
 			kind.Policy.GetMode() != agentv1.PolicyMode_POLICY_MODE_PROTECT {
 			s.Logger.WarnContext(ctx, "Skipping Istio policy event with unknown mode", "mode", kind.Policy.GetMode())
@@ -261,6 +265,7 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 			observation.Source.OwnerName = host
 		}
 	}
+	s.Instruments.RecordDeny(ctx, types.ProviderIstio, observation.Action)
 	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
 	if s.ViolationBuffer != nil {
 		if dropped := s.ViolationBuffer.Record(observation); dropped {

@@ -60,7 +60,7 @@ func (r *WorkloadNetworkPolicyReconciler) Reconcile(
 	ctx context.Context,
 	req ctrl.Request,
 ) (ctrl.Result, error) {
-	log := log.FromContext(ctx)
+	log := loggerFromContext(ctx)
 
 	var wnp securityv1alpha1.WorkloadNetworkPolicy
 	if err := r.Get(ctx, req.NamespacedName, &wnp); err != nil {

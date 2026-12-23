@@ -10,17 +10,11 @@ sources:
       file: charts/network-enforcer/Chart.yaml
       key: $.version
   releaseVersion:
-    name: "Get latest network-enforcer version"
-    kind: githubrelease
+    name: "Get the network-enforcer release version"
+    kind: shell
     spec:
-      owner: '{{ .github.owner }}'
-      repository: network-enforcer
-      typefilter: # Getting both pre-releases and releases
-        prerelease: true
-        release: true
-      versionfilter:
-        kind: "semver"
-        pattern: ">=v0.0.0-0" # -0 suffix is required to get prerelease
+      command: |
+        echo '{{ requiredEnv "RELEASE_VERSION" }}'
   readmeFile:
     kind: file
     spec:
@@ -45,7 +39,7 @@ scms:
 
 conditions:
   prerelease:
-    name: Check if the latest network-enforcer release is a pre-release
+    name: Check if the network-enforcer release is a pre-release
     disablesourceinput: true
     kind: shell
     spec:

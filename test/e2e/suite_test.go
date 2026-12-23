@@ -50,6 +50,10 @@ var (
 
 func TestMain(m *testing.M) {
 	testSuiteConf := loadSuiteConfig()
+	if err := testSuiteConf.checkProviderIsSet(); err != nil {
+		fmt.Fprintln(os.Stderr, "❌", err)
+		os.Exit(1)
+	}
 
 	path := conf.ResolveKubeConfigFile()
 	// WithFailFast allows us to skip the teardown phase in case of test failures

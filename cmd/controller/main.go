@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -58,6 +59,7 @@ import (
 	"github.com/kubewarden/network-enforcer/internal/flowdumper"
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
 	"github.com/kubewarden/network-enforcer/internal/istio"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/scraper"
 	"github.com/kubewarden/network-enforcer/internal/telemetry"
@@ -161,6 +163,12 @@ func parseLogLevel(level string) (slog.Level, error) {
 	return parsed, nil
 }
 
+// newLogger returns the controller logger, which writes JSON records to w.
+func newLogger(w io.Writer, level slog.Level) *slog.Logger {
+	handler := telemetry.NewTraceContextHandler(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}))
+	return slog.New(handler).With("component", "controller")
+}
+
 // parseLearningNamespaceSelector parses a JSON LabelSelector, for example {"matchLabels":{"env":"prod"}}.
 // It returns a nil selector when the value is empty, which disables learning.
 func parseLearningNamespaceSelector(s string) (labels.Selector, error) {
@@ -234,6 +242,7 @@ func setupProviderScraper(
 	violationBuffer *ringbuf.Buffer[violation.Observation],
 	flowDumperBuffer *ringbuf.Buffer[json.RawMessage],
 	eventLogger otellog.Logger,
+	instruments *metrics.Instruments,
 ) error {
 	providerName := types.Provider(conf.provider.name)
 	logger.InfoContext(ctx, "Configuring scraper", "provider", providerName)
@@ -247,6 +256,7 @@ func setupProviderScraper(
 			ViolationBuffer:      violationBuffer,
 			EnqueueLearningEvent: learningEnqueueFunc,
 			ViolationOtelLogger:  eventLogger,
+			Instruments:          instruments,
 			Logger:               logger.With("component", "istio-scraper"),
 			Enricher:             istio.NewEnricher(mgr.GetClient()),
 			FlowDumperBuffer:     flowDumperBuffer,
@@ -280,6 +290,7 @@ func setupProviderScraper(
 			Endpoint:             conf.provider.endpoint,
 			EnqueueLearningEvent: learningEnqueueFunc,
 			ViolationOtelLogger:  eventLogger,
+			Instruments:          instruments,
 			ViolationBuffer:      violationBuffer,
 			FlowDumperBuffer:     flowDumperBuffer,
 			CertSource:           certSource,
@@ -303,6 +314,7 @@ func setupProviderScraper(
 			EnqueueLearningEvent: learningEnqueueFunc,
 			Logger:               logger.With("component", "calico-scraper"),
 			ViolationOtelLogger:  eventLogger,
+			Instruments:          instruments,
 			ViolationBuffer:      violationBuffer,
 			FlowDumperBuffer:     flowDumperBuffer,
 			CertSource:           certSource,
@@ -409,8 +421,12 @@ func controllerVersion() string {
 	return ""
 }
 
-func setupTelemetry(ctx context.Context, logger *slog.Logger) (otellog.Logger, func(), error) {
-	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion())
+func setupTelemetry(
+	ctx context.Context,
+	logger *slog.Logger,
+	opts ...telemetry.Option,
+) (otellog.Logger, func(), error) {
+	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion(), opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
@@ -458,11 +474,20 @@ func run(logger *slog.Logger, conf *config) error {
 		return fmt.Errorf("unable to set up WorkloadNetworkPolicy target indexer: %w", err)
 	}
 
-	eventLogger, shutdownTelemetry, err := setupTelemetry(ctx, logger)
+	eventLogger, shutdownTelemetry, err := setupTelemetry(ctx, logger,
+		telemetry.WithPrometheusRegisterer(ctrlmetrics.Registry),
+		telemetry.WithMetricProducer(newClassicEnforcerProducer(ctrlmetrics.Registry)),
+	)
 	if err != nil {
 		return err
 	}
 	defer shutdownTelemetry()
+
+	provider := types.Provider(conf.provider.name)
+	instruments, err := newMetricInstruments(mgr.GetClient(), provider)
+	if err != nil {
+		return fmt.Errorf("unable to create metric instruments: %w", err)
+	}
 
 	// Create the violation ring buffer shared
 	violationBuffer := ringbuf.New[violation.Observation]()
@@ -490,12 +515,14 @@ func run(logger *slog.Logger, conf *config) error {
 		logger.InfoContext(ctx, "Learning mode is enabled", "namespaceSelector", learningNamespaceSelector.String())
 	}
 
-	learningReconciler := controller.NewLearningReconciler(
+	learningReconciler := controller.NewLearningReconcilerWithMetrics(
 		mgr.GetClient(),
 		mgr.GetScheme(),
 		violationBuffer,
 		eventLogger,
 		learningNamespaceSelector,
+		provider,
+		instruments,
 	)
 	if err = learningReconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create learning reconciler: %w", err)
@@ -509,11 +536,12 @@ func run(logger *slog.Logger, conf *config) error {
 		violationBuffer,
 		flowDumperBuffer,
 		eventLogger,
+		instruments,
 	); err != nil {
 		return err
 	}
 
-	if err = setupControllers(ctx, logger, mgr, conf, eventLogger, violationBuffer); err != nil {
+	if err = setupControllers(ctx, logger, mgr, conf, eventLogger, violationBuffer, instruments); err != nil {
 		return err
 	}
 
@@ -558,6 +586,7 @@ func setupControllers(
 	conf *config,
 	eventLogger otellog.Logger,
 	violationBuffer *ringbuf.Buffer[violation.Observation],
+	instruments *metrics.Instruments,
 ) error {
 	if err := (&controller.WorkloadNetworkPolicyReconciler{
 		Client: mgr.GetClient(),
@@ -578,9 +607,12 @@ func setupControllers(
 	logger.InfoContext(ctx, "Setting up WorkloadNetworkPolicyStatusSync with",
 		"config", conf.wnpStatusSyncConfig)
 	conf.wnpStatusSyncConfig.MetricsRegisterer = ctrlmetrics.Registry
+	conf.wnpStatusSyncConfig.Provider = types.Provider(conf.provider.name)
+	conf.wnpStatusSyncConfig.Instruments = instruments
 	wnpStatusSync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		mgr.GetClient(),
 		mgr.GetAPIReader(),
+		logger,
 		&conf.wnpStatusSyncConfig,
 	)
 	if err != nil {
@@ -692,8 +724,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to parse log level: %v\n", err)
 		os.Exit(1)
 	}
-	slogHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parsedLogLevel})
-	slogger := slog.New(slogHandler).With("component", "controller")
+	slogger := newLogger(os.Stdout, parsedLogLevel)
 	slog.SetDefault(slogger)
 	ctrl.SetLogger(logr.FromSlogHandler(slogger.Handler()))
 

@@ -269,11 +269,16 @@ generate-calico-goldmane-proto: download-calico-goldmane-proto $(BUF) ## Generat
 # Example: `make test-e2e E2E_PROVIDER=istio`
 #
 # Set E2E_USE_EXISTING_CLUSTER=true to reuse an existing cluster.
+# You must then also set E2E_PROVIDER to the provider of that cluster.
 # Set E2E_DEPENDENCIES=none to skip dependency installation (useful with existing clusters).
 # cert-manager must still be available because the chart always enables its validating webhook.
-# Example: `make test-e2e E2E_USE_EXISTING_CLUSTER=true E2E_DEPENDENCIES=none`
+# Example: `make test-e2e E2E_USE_EXISTING_CLUSTER=true E2E_PROVIDER=istio E2E_DEPENDENCIES=none`
 # Set E2E_NO_REBUILD=true to skip image building. This reuses the locally available controller and agent images.
+# An existing cluster gets no default provider, so that the e2e suite can report the missing value.
+ifneq ($(E2E_USE_EXISTING_CLUSTER),true)
 E2E_PROVIDER ?= istio
+endif
+
 .PHONY: e2e-preflight
 e2e-preflight: ## Check the host can run the kind-based e2e tests (container tool, cgroups, SELinux, inotify...).
 	CONTAINER_TOOL=$(CONTAINER_TOOL) ./hack/e2e-preflight.sh
@@ -282,6 +287,7 @@ e2e-preflight: ## Check the host can run the kind-based e2e tests (container too
 ifneq ($(E2E_USE_EXISTING_CLUSTER),true)
 test-e2e: e2e-preflight
 endif
+
 test-e2e:
 ifneq ($(E2E_USE_EXISTING_CLUSTER),true)
 ifeq ($(E2E_NO_REBUILD),)
