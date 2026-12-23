@@ -34,7 +34,15 @@ func newTestLearningReconciler(t *testing.T, objs []client.Object) *LearningReco
 		WithScheme(scheme).
 		WithObjects(append(objs, &corev1.Namespace{Name: "default"})...).
 		Build()
-	r := NewLearningReconciler(cl, scheme, ringbuf.New[violation.Observation](), nil, labels.Everything())
+	r := NewLearningReconcilerWithMetrics(
+		cl,
+		scheme,
+		ringbuf.New[violation.Observation](),
+		nil,
+		labels.Everything(),
+		netypes.ProviderCilium,
+		nil,
+	)
 	require.NotNil(t, r)
 	return r
 }

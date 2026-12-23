@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -42,6 +43,7 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
+	"github.com/kubewarden/network-enforcer/internal/types/otlp"
 )
 
 type otlpReceiver struct {
@@ -340,7 +342,9 @@ func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 			otel.SetTracerProvider(sentinelTP)
 			otel.SetMeterProvider(sentinelMP)
 
-			logger, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
+			registry := prometheus.NewRegistry()
+			opt := WithPrometheusRegisterer(registry)
+			logger, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0", opt)
 			require.ErrorContains(t, err, tc.wantErr)
 			require.Nil(t, logger)
 			require.Nil(t, clientProvider)
@@ -348,8 +352,25 @@ func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 			require.Same(t, sentinelTP, otel.GetTracerProvider())
 			require.Same(t, sentinelMP, otel.GetMeterProvider())
 			assertW3CPropagators(t)
+
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			_, _, retryShutdown, err := Setup(t.Context(), "test-service", "v0.0.0", opt)
+			require.NoError(t, err, "a failed setup must unregister its Prometheus collector")
+			require.NoError(t, retryShutdown(t.Context()))
 		})
 	}
+}
+
+func TestNewLogProviderRejectsUnsupportedProtocol(t *testing.T) {
+	t.Parallel()
+	logger, provider, err := newLogProvider(
+		t.Context(),
+		otlp.Protocol("unsupported"),
+		buildResource(t.Context(), "network-enforcer", "test"),
+	)
+	require.ErrorContains(t, err, "unsupported protocol")
+	require.Nil(t, logger)
+	require.Nil(t, provider)
 }
 
 func TestSetupExportsAllSignals(t *testing.T) {

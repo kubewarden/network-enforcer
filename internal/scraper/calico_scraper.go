@@ -12,9 +12,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	pb "github.com/kubewarden/network-enforcer/internal/scraper/goldmane"
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
+	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 )
 
@@ -28,6 +30,7 @@ type CalicoScraperConfig struct {
 	Endpoint             string
 	EnqueueLearningEvent LearningEnqueueFunc
 	Logger               *slog.Logger
+	Instruments          *metrics.Instruments
 	ViolationOtelLogger  otellog.Logger
 	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
 	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
@@ -127,32 +130,37 @@ func (s *CalicoScraper) stream(ctx context.Context, successfulConnection *bool) 
 			return fmt.Errorf("error receiving flow from Goldmane: %w", recvErr)
 		}
 		*successfulConnection = true
-		dumpFlow(ctx, s.Logger, s.FlowDumperBuffer, flowResult)
+		s.handleFlow(ctx, flowResult)
+	}
+}
 
-		result := resolveParsedFlow(ctx, s.resolve, s.Client, parseCalicoFlow(flowResult))
-		switch result.outcome {
-		case processFlowOutcomeSkip:
-			// nothing; continue
-		case processFlowOutcomeError:
-			s.Logger.ErrorContext(ctx, "Failed to process flow",
-				"flow", flowResult,
-				"error", result.err,
-			)
-		case processFlowOutcomeEnqueue:
-			if !s.EnqueueLearningEvent(result.event) {
-				s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
-			}
-		case processFlowOutcomeViolation:
-			s.Logger.InfoContext(ctx, "Received violation", "violation", result.observation)
-			violation.EmitOtelLog(ctx, s.ViolationOtelLogger, result.observation)
-			if dropped := s.ViolationBuffer.Record(result.observation); dropped {
-				s.Logger.WarnContext(ctx, "Violation buffer is full, dropped the oldest violation")
-			}
-		default:
-			s.Logger.ErrorContext(ctx, "Failed to process flow",
-				"flow", flowResult,
-				"error", "unknown flow outcome",
-			)
+func (s *CalicoScraper) handleFlow(ctx context.Context, flowResult *pb.FlowResult) {
+	s.Instruments.RecordFlow(ctx, types.ProviderCalico)
+	dumpFlow(ctx, s.Logger, s.FlowDumperBuffer, flowResult)
+
+	result := resolveParsedFlow(ctx, s.resolve, s.Client, parseCalicoFlow(flowResult))
+	switch result.outcome {
+	case processFlowOutcomeSkip:
+	case processFlowOutcomeError:
+		s.Logger.ErrorContext(ctx, "Failed to process flow",
+			"flow", flowResult,
+			"error", result.err,
+		)
+	case processFlowOutcomeEnqueue:
+		if s.EnqueueLearningEvent != nil && !s.EnqueueLearningEvent(result.event) {
+			s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
 		}
+	case processFlowOutcomeViolation:
+		s.Logger.InfoContext(ctx, "Received violation", "violation", result.observation)
+		s.Instruments.RecordDeny(ctx, types.ProviderCalico, result.observation.Action)
+		violation.EmitOtelLog(ctx, s.ViolationOtelLogger, result.observation)
+		if dropped := s.ViolationBuffer.Record(result.observation); dropped {
+			s.Logger.WarnContext(ctx, "Violation buffer is full, dropped the oldest violation")
+		}
+	default:
+		s.Logger.ErrorContext(ctx, "Failed to process flow",
+			"flow", flowResult,
+			"error", "unknown flow outcome",
+		)
 	}
 }

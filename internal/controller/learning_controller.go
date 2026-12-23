@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
@@ -39,6 +40,8 @@ type LearningReconciler struct {
 	eventChan           chan event.TypedGenericEvent[types.LearningEvent]
 	violationBuffer     *ringbuf.Buffer[violation.Observation]
 	violationOtelLogger otellog.Logger
+	provider            types.Provider
+	instruments         *metrics.Instruments
 	// learningNamespaceSelector selects the namespaces where proposals are written.
 	// A nil selector disables learning.
 	learningNamespaceSelector labels.Selector
@@ -50,12 +53,14 @@ type LearningReconciler struct {
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicyproposals,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicies,verbs=get;list;watch
 
-func NewLearningReconciler(
+func NewLearningReconcilerWithMetrics(
 	client client.Client,
 	scheme *runtime.Scheme,
 	violationBuffer *ringbuf.Buffer[violation.Observation],
 	violationOtelLogger otellog.Logger,
 	learningNamespaceSelector labels.Selector,
+	provider types.Provider,
+	instruments *metrics.Instruments,
 ) *LearningReconciler {
 	return &LearningReconciler{
 		Client: client,
@@ -67,6 +72,8 @@ func NewLearningReconciler(
 		violationBuffer:           violationBuffer,
 		violationOtelLogger:       violationOtelLogger,
 		learningNamespaceSelector: learningNamespaceSelector,
+		provider:                  provider,
+		instruments:               instruments,
 	}
 }
 
@@ -119,6 +126,7 @@ func (r *LearningReconciler) enqueueEvent(evt types.LearningEvent) bool {
 	case r.eventChan <- event.TypedGenericEvent[types.LearningEvent]{Object: evt}:
 		return true
 	default:
+		r.instruments.RecordDroppedLearningEvent(context.Background(), r.provider)
 		return false
 	}
 }
