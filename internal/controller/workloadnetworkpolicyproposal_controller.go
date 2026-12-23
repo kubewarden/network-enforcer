@@ -11,7 +11,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/workload"
@@ -31,7 +30,7 @@ func (r *WorkloadNetworkPolicyProposalReconciler) Reconcile(
 	ctx context.Context,
 	req ctrl.Request,
 ) (ctrl.Result, error) {
-	log := log.FromContext(ctx)
+	log := loggerFromContext(ctx)
 
 	log.Info("workloadnetworkpolicyproposal", "req", req)
 
@@ -160,7 +159,7 @@ func (r *WorkloadNetworkPolicyProposalReconciler) reconcileOwnership(
 	ctx context.Context,
 	proposal *securityv1alpha1.WorkloadNetworkPolicyProposal,
 ) (bool, error) {
-	logger := log.FromContext(ctx)
+	logger := loggerFromContext(ctx)
 
 	wk, ok := ownerRefFromProposalName(proposal.Namespace, proposal.Name)
 	if !ok {

@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -23,6 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	nettestutil "github.com/kubewarden/network-enforcer/internal/testutil"
 	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
@@ -586,6 +591,40 @@ func TestSyncCountsUnattributedWhenNoWNPs(t *testing.T) {
 	require.Empty(t, sync.violationBuffer.Drain(), "buffer should have been drained")
 	require.InDelta(t, 1, testutil.ToFloat64(m.unattributed.WithLabelValues(
 		string(obs.Provider), string(obs.Direction), unattributedReasonNoTargetPolicy)), 0)
+}
+
+// TestSyncLogsCarryTraceContext verifies that the sync loop sends the span context to the log handler.
+func TestSyncLogsCarryTraceContext(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := slog.New(telemetry.NewTraceContextHandler(
+		slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	))
+	statusSync, err := NewWorkloadNetworkPolicyStatusSync(
+		fake.NewClientBuilder().WithScheme(newTestScheme()).Build(),
+		nil,
+		logger,
+		&WorkloadNetworkPolicyStatusSyncConfig{
+			UpdateInterval:  time.Hour,
+			ViolationBuffer: ringbuf.New[violation.Observation](),
+		},
+	)
+	require.NoError(t, err)
+
+	tracerProvider := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tracerProvider.Shutdown(context.Background()) })
+	ctx, span := tracerProvider.Tracer("test").Start(t.Context(), "status-sync")
+	defer span.End()
+
+	require.NoError(t, statusSync.sync(ctx))
+
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &record))
+	require.Equal(t, "No WorkloadNetworkPolicies found, skipping status update", record["msg"])
+	require.Equal(t, "WorkloadNetworkPolicyStatusSync", record["logger"])
+	require.Equal(t, span.SpanContext().TraceID().String(), record["trace_id"])
+	require.Equal(t, span.SpanContext().SpanID().String(), record["span_id"])
 }
 
 // TestNewWorkloadNetworkPolicyStatusSync validates config.

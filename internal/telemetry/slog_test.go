@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -57,6 +58,24 @@ func TestTraceContextHandler_PreservesAttrsAndGroups(t *testing.T) {
 		traceIDKey: span.SpanContext().TraceID().String(),
 		spanIDKey:  span.SpanContext().SpanID().String(),
 	}, record["req"])
+}
+
+// TestTraceContextHandler_WritesIDsOnce verifies that a second wrap of a derived handler does not repeat the identifiers.
+// It counts the keys in the raw text, because a JSON parser hides duplicate keys.
+func TestTraceContextHandler_WritesIDsOnce(t *testing.T) {
+	var buf bytes.Buffer
+	derived := slog.New(NewTraceContextHandler(slog.NewJSONHandler(&buf, nil))).With("component", "controller")
+	logger := slog.New(NewTraceContextHandler(derived.Handler()))
+
+	tracerProvider := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tracerProvider.Shutdown(context.Background()) })
+
+	ctx, span := tracerProvider.Tracer("test").Start(t.Context(), "op")
+	defer span.End()
+	logger.InfoContext(ctx, "hello")
+
+	assert.Equal(t, 1, strings.Count(buf.String(), `"trace_id"`))
+	assert.Equal(t, 1, strings.Count(buf.String(), `"span_id"`))
 }
 
 // TestTraceContextHandler_NoSpan asserts the wrapper is a transparent pass-through,

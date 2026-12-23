@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -160,6 +161,12 @@ func parseLogLevel(level string) (slog.Level, error) {
 		return 0, fmt.Errorf("invalid log level %q: %w", level, err)
 	}
 	return parsed, nil
+}
+
+// newLogger returns the controller logger, which writes JSON records to w.
+func newLogger(w io.Writer, level slog.Level) *slog.Logger {
+	handler := telemetry.NewTraceContextHandler(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}))
+	return slog.New(handler).With("component", "controller")
 }
 
 // parseLearningNamespaceSelector parses a JSON LabelSelector, for example {"matchLabels":{"env":"prod"}}.
@@ -717,10 +724,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to parse log level: %v\n", err)
 		os.Exit(1)
 	}
-	slogHandler := telemetry.NewTraceContextHandler(
-		slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parsedLogLevel}),
-	)
-	slogger := slog.New(slogHandler).With("component", "controller")
+	slogger := newLogger(os.Stdout, parsedLogLevel)
 	slog.SetDefault(slogger)
 	ctrl.SetLogger(logr.FromSlogHandler(slogger.Handler()))
 

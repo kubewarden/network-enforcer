@@ -14,6 +14,19 @@ const (
 	spanIDKey  = "span_id"
 )
 
+// TraceAttrs returns the `trace_id` and `span_id` key/value pairs of the active span in ctx.
+// If ctx has no valid span, it returns nil.
+func TraceAttrs(ctx context.Context) []any {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return nil
+	}
+	return []any{
+		traceIDKey, sc.TraceID().String(),
+		spanIDKey, sc.SpanID().String(),
+	}
+}
+
 // traceContextHandler wraps a [slog.Handler] and decorates every record with the active span's trace_id and span_id,
 // when the record's context carries one.
 //
@@ -44,12 +57,9 @@ func (h *traceContextHandler) Enabled(ctx context.Context, level slog.Level) boo
 // then delegates to the inner handler.
 // The record is cloned before mutation so downstream handlers (or future fan-out wrappers) never see attrs leaked from a shared backing array.
 func (h *traceContextHandler) Handle(ctx context.Context, record slog.Record) error {
-	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+	if attrs := TraceAttrs(ctx); len(attrs) > 0 {
 		record = record.Clone()
-		record.AddAttrs(
-			slog.String(traceIDKey, sc.TraceID().String()),
-			slog.String(spanIDKey, sc.SpanID().String()),
-		)
+		record.Add(attrs...)
 	}
 	if err := h.inner.Handle(ctx, record); err != nil {
 		return fmt.Errorf("inner slog handler: %w", err)

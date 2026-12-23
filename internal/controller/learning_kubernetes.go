@@ -10,7 +10,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/types"
@@ -77,7 +76,7 @@ func (r *LearningReconciler) reconcileKubernetesProposal(
 			return nil
 		}
 		if err = r.evaluateMonitorViolation(ctx, policy, workload, peer, protocol, direction, dstPort); err != nil {
-			log.FromContext(ctx).Info("Failed to evaluate monitor violation", "msg", err.Error())
+			loggerFromContext(ctx).Info("Failed to evaluate monitor violation", "msg", err.Error())
 		}
 		return nil
 	default:
