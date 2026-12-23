@@ -13,7 +13,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
@@ -156,7 +155,7 @@ func (r *WorkloadNetworkPolicyReconciler) duplicateTargetPolicies(
 		client.InNamespace(wnp.Namespace),
 		client.MatchingFields{workload.WNPTargetIndexField: target.target},
 	); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to list WorkloadNetworkPolicies for policy change",
+		loggerFromContext(ctx).Error(err, "Failed to list WorkloadNetworkPolicies for policy change",
 			"namespace", wnp.Namespace, "name", wnp.Name)
 		return nil
 	}

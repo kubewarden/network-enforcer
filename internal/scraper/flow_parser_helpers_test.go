@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"reflect"
 	"testing"
@@ -356,6 +357,7 @@ func startStatusSync(
 	sync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		cl,
 		cl,
+		slog.New(slog.DiscardHandler),
 		&controller.WorkloadNetworkPolicyStatusSyncConfig{
 			UpdateInterval:    10 * time.Millisecond,
 			ViolationBuffer:   buffer,

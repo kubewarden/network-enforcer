@@ -24,7 +24,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
@@ -98,7 +97,7 @@ func (v *PolicyValidator) validateUniqueTarget(
 	}
 
 	ref := wnp.Spec.TargetRef
-	log.FromContext(ctx).Info("Rejected WorkloadNetworkPolicy with a taken targetRef and direction",
+	loggerFromContext(ctx).Info("Rejected WorkloadNetworkPolicy with a taken targetRef and direction",
 		"namespace", wnp.Namespace, "name", wnp.Name, "conflicts", conflicts)
 	return apierrors.NewInvalid(
 		securityv1alpha1.GroupVersion.WithKind(

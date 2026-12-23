@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -70,6 +71,7 @@ func (tc statusMetricsCase) run(t *testing.T) {
 	syncer, err := NewWorkloadNetworkPolicyStatusSync(
 		statusClient,
 		inner,
+		slog.New(slog.DiscardHandler),
 		&WorkloadNetworkPolicyStatusSyncConfig{
 			UpdateInterval: time.Minute, Provider: types.ProviderCilium, Instruments: instruments,
 		},

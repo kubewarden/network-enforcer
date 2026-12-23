@@ -19,15 +19,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -49,6 +53,66 @@ type stubManager struct {
 
 func (s stubManager) GetAPIReader() client.Reader {
 	return s.reader
+}
+
+func TestNewLoggerKeepsLogrOutput(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := logr.FromSlogHandler(newLogger(&buf, slog.LevelInfo).Handler())
+	logger.WithName("controller-runtime").WithValues("controller", "test").Error(errors.New("boom"), "Reconciler error")
+
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &record))
+	delete(record, slog.TimeKey)
+	require.Equal(t, map[string]any{
+		"level":      "ERROR",
+		"msg":        "Reconciler error",
+		"component":  "controller",
+		"controller": "test",
+		"logger":     "controller-runtime",
+		"err":        "boom",
+	}, record)
+}
+
+func TestNewLoggerFiltersByLogLevel(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		logLevel string
+		want     []string
+	}{
+		{logLevel: "debug", want: []string{"debug", "info", "warn", "error"}},
+		{logLevel: "info", want: []string{"info", "warn", "error"}},
+		{logLevel: "warn", want: []string{"warn", "error"}},
+		{logLevel: "error", want: []string{"error"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.logLevel, func(t *testing.T) {
+			t.Parallel()
+
+			level, err := parseLogLevel(tc.logLevel)
+			require.NoError(t, err)
+
+			var buf bytes.Buffer
+			logger := newLogger(&buf, level)
+			logger.DebugContext(t.Context(), "debug")
+			logger.InfoContext(t.Context(), "info")
+			logger.WarnContext(t.Context(), "warn")
+			logger.ErrorContext(t.Context(), "error")
+
+			var got []string
+			for line := range strings.Lines(buf.String()) {
+				var record struct {
+					Msg string `json:"msg"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(line), &record))
+				got = append(got, record.Msg)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestValidateCalicoTLSMode(t *testing.T) {

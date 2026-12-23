@@ -13,7 +13,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 )
@@ -222,7 +221,7 @@ func (r *WorkloadNetworkPolicyReconciler) policiesForWorkload(
 ) []ctrl.Request {
 	var policies securityv1alpha1.WorkloadNetworkPolicyList
 	if err := r.List(ctx, &policies, client.InNamespace(obj.GetNamespace())); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to list WorkloadNetworkPolicies for workload change",
+		loggerFromContext(ctx).Error(err, "Failed to list WorkloadNetworkPolicies for workload change",
 			"namespace", obj.GetNamespace(), "name", obj.GetName())
 		return nil
 	}
