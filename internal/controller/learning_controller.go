@@ -53,24 +53,6 @@ type LearningReconciler struct {
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicyproposals,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicies,verbs=get;list;watch
 
-func NewLearningReconciler(
-	client client.Client,
-	scheme *runtime.Scheme,
-	violationBuffer *ringbuf.Buffer[violation.Observation],
-	violationOtelLogger otellog.Logger,
-	learningNamespaceSelector labels.Selector,
-) *LearningReconciler {
-	return NewLearningReconcilerWithMetrics(
-		client,
-		scheme,
-		violationBuffer,
-		violationOtelLogger,
-		learningNamespaceSelector,
-		"",
-		nil,
-	)
-}
-
 func NewLearningReconcilerWithMetrics(
 	client client.Client,
 	scheme *runtime.Scheme,

@@ -7,7 +7,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -52,14 +51,6 @@ func TestLearningReconcilerRecordsProposalChanges(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestNewLearningReconcilerDefaultsToNoMetrics(t *testing.T) {
-	t.Parallel()
-	r := NewLearningReconciler(nil, runtime.NewScheme(), nil, nil, nil)
-	require.NotNil(t, r)
-	require.Empty(t, r.provider)
-	require.Nil(t, r.instruments)
 }
 
 func TestLearningReconcilerRecordsChannelFullAndMonitorDenial(t *testing.T) {
