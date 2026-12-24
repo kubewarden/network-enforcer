@@ -32,7 +32,7 @@ func TestCalicoScraperDialOptions(t *testing.T) {
 				Endpoint:   "goldmane.calico-system.svc:7443",
 				CertSource: &stubCertSource{ca: ca, cert: cert, key: key},
 			},
-			expectedOptCount: 1,
+			expectedOptCount: 2,
 		},
 		{
 			name: "server name override is also the authority",
@@ -41,7 +41,7 @@ func TestCalicoScraperDialOptions(t *testing.T) {
 				CertSource:    &stubCertSource{ca: ca, cert: cert, key: key},
 				TLSServerName: "goldmane.example.svc",
 			},
-			expectedOptCount: 2,
+			expectedOptCount: 3,
 		},
 		{
 			name: "nil cert source",

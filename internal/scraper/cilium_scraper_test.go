@@ -60,7 +60,7 @@ func newClientCertPEMs(t *testing.T) ([]byte, []byte, []byte) {
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
 	require.NoError(t, err)
@@ -122,7 +122,7 @@ func TestCiliumScraperDialOptions(t *testing.T) {
 			conf: CiliumScraperConfig{
 				Endpoint: "hubble-relay.kube-system.svc:80",
 			},
-			expectedOptCount: 1,
+			expectedOptCount: 2,
 		},
 		{
 			name: "server name override is also the authority",
@@ -131,7 +131,7 @@ func TestCiliumScraperDialOptions(t *testing.T) {
 				CertSource:    &stubCertSource{ca: ca, cert: cert, key: key},
 				TLSServerName: "ui.hubble-relay.cilium.io",
 			},
-			expectedOptCount: 2,
+			expectedOptCount: 3,
 		},
 		{
 			name: "no override leaves the endpoint authority alone",
@@ -139,7 +139,7 @@ func TestCiliumScraperDialOptions(t *testing.T) {
 				Endpoint:   "hubble-relay.kube-system.svc:443",
 				CertSource: &stubCertSource{ca: ca, cert: cert, key: key},
 			},
-			expectedOptCount: 1,
+			expectedOptCount: 2,
 		},
 	}
 
