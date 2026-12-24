@@ -11,8 +11,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/baggage"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
@@ -26,20 +30,85 @@ func TestAgentClientFactoryScrapesOverMTLS(t *testing.T) {
 	controllerDir := t.TempDir()
 	ca.writeLeaf(t, serverDir, "agent-pod", x509.ExtKeyUsageServerAuth)
 	ca.writeLeaf(t, controllerDir, controllerSAN, x509.ExtKeyUsageClientAuth)
-	addr := startTestServer(
-		t,
-		ServerConfig{MTLSEnabled: true, CertDirPath: serverDir, ExpectedClientSAN: controllerSAN},
-	)
-	factory, err := NewAgentClientFactory(AgentFactoryConfig{MTLSEnabled: true, CertDirPath: controllerDir})
+	serverProvider, serverRecorder := newTestTracerProvider()
+	clientProvider, clientRecorder := newTestTracerProvider()
+	batchProvider, batchRecorder := newTestTracerProvider()
+	service := newTraceProbeService()
+	addr := startTestServerWithService(t, ServerConfig{
+		MTLSEnabled: true, CertDirPath: serverDir, ExpectedClientSAN: controllerSAN, TracerProvider: serverProvider,
+	}, service)
+	factory, err := NewAgentClientFactory(AgentFactoryConfig{
+		MTLSEnabled: true, CertDirPath: controllerDir, TracerProvider: clientProvider,
+	})
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	traceState, err := trace.ParseTraceState("vendor=value")
+	require.NoError(t, err)
+	traceID, err := trace.TraceIDFromHex("0102030405060708090a0b0c0d0e0f10")
+	require.NoError(t, err)
+	spanID, err := trace.SpanIDFromHex("0102030405060708")
+	require.NoError(t, err)
+	ctx = trace.ContextWithSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceState: traceState,
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	}))
+	ctx, batch := batchProvider.Tracer("test").Start(ctx, "istio.agent.scrape")
+	defer batch.End()
+	bag, err := baggage.Parse("test=value")
+	require.NoError(t, err)
+	ctx = baggage.ContextWithBaggage(ctx, bag)
 	client, err := factory.Dial(ctx, addr, "agent-pod")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	events, err := client.ScrapeEvents(ctx)
 	require.NoError(t, err)
-	assert.Len(t, events, 1)
+	require.Len(t, events, 1)
+
+	clientSpan := requireScrapeRPCSpan(t, clientRecorder, trace.SpanKindClient, "OK")
+	serverSpan := requireScrapeRPCSpan(t, serverRecorder, trace.SpanKindServer, "OK")
+	require.Len(t, batchRecorder.Started(), 1)
+	require.True(t, batch.SpanContext().Equal(clientSpan.Parent()))
+	require.True(t, clientSpan.SpanContext().WithRemote(true).Equal(serverSpan.Parent()))
+	require.Equal(t, batch.SpanContext().TraceID(), serverSpan.SpanContext().TraceID())
+	require.Equal(t, "vendor=value", serverSpan.Parent().TraceState().String())
+	scrapeMD, _ := metadata.FromIncomingContext(<-service.scrapeContext)
+	require.NotEmpty(t, scrapeMD.Get("traceparent"))
+	require.Equal(t, []string{"vendor=value"}, scrapeMD.Get("tracestate"))
+	require.Empty(t, scrapeMD.Get("baggage"))
+
+	_, err = client.GetStatus(ctx)
+	require.NoError(t, err)
+	statusMD, _ := metadata.FromIncomingContext(<-service.statusContext)
+	require.Empty(t, statusMD.Get("traceparent"))
+	require.Empty(t, statusMD.Get("tracestate"))
+	require.Len(t, clientRecorder.Started(), 1)
+	require.Len(t, serverRecorder.Started(), 1)
+}
+
+func TestAgentClientFactoryScrapeEventsStartsRootWithoutParent(t *testing.T) {
+	t.Parallel()
+	serverProvider, serverRecorder := newTestTracerProvider()
+	clientProvider, clientRecorder := newTestTracerProvider()
+	addr := startTestServer(t, ServerConfig{TracerProvider: serverProvider})
+	factory, err := NewAgentClientFactory(AgentFactoryConfig{TracerProvider: clientProvider})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := factory.Dial(ctx, addr, "agent-pod")
+	require.NoError(t, err)
+	defer client.Close()
+	events, err := client.ScrapeEvents(ctx)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+
+	clientSpan := requireScrapeRPCSpan(t, clientRecorder, trace.SpanKindClient, "OK")
+	serverSpan := requireScrapeRPCSpan(t, serverRecorder, trace.SpanKindServer, "OK")
+	require.False(t, clientSpan.Parent().IsValid())
+	require.True(t, clientSpan.SpanContext().WithRemote(true).Equal(serverSpan.Parent()))
 }
 
 func TestAgentClientFactoryRejectsWrongTLSIdentities(t *testing.T) {
@@ -73,11 +142,17 @@ func TestAgentClientFactoryRejectsWrongTLSIdentities(t *testing.T) {
 			serverDir, clientDir := t.TempDir(), t.TempDir()
 			ca.writeLeaf(t, serverDir, tc.serverSAN, x509.ExtKeyUsageServerAuth)
 			ca.writeLeaf(t, clientDir, tc.clientSAN, x509.ExtKeyUsageClientAuth)
-			addr := startTestServer(
-				t,
-				ServerConfig{MTLSEnabled: true, CertDirPath: serverDir, ExpectedClientSAN: tc.expectedClient},
-			)
-			factory, err := NewAgentClientFactory(AgentFactoryConfig{MTLSEnabled: true, CertDirPath: clientDir})
+			serverProvider, serverRecorder := newTestTracerProvider()
+			clientProvider, clientRecorder := newTestTracerProvider()
+			addr := startTestServer(t, ServerConfig{
+				MTLSEnabled:       true,
+				CertDirPath:       serverDir,
+				ExpectedClientSAN: tc.expectedClient,
+				TracerProvider:    serverProvider,
+			})
+			factory, err := NewAgentClientFactory(AgentFactoryConfig{
+				MTLSEnabled: true, CertDirPath: clientDir, TracerProvider: clientProvider,
+			})
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -86,6 +161,10 @@ func TestAgentClientFactoryRejectsWrongTLSIdentities(t *testing.T) {
 			defer client.Close()
 			_, err = client.ScrapeEvents(ctx)
 			require.Error(t, err)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			span := requireScrapeRPCSpan(t, clientRecorder, trace.SpanKindClient, "UNAVAILABLE")
+			require.Equal(t, otelcodes.Error, span.Status().Code)
+			require.Empty(t, serverRecorder.Started())
 		})
 	}
 }

@@ -13,13 +13,21 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/baggage"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
 	agentv1 "github.com/kubewarden/network-enforcer/proto/agent/v1"
@@ -89,6 +97,121 @@ func TestServerServesPlaintextWhenMTLSDisabled(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestServerScrapeEventsTraceParent(t *testing.T) {
+	t.Parallel()
+	const traceparent = "00-0102030405060708090a0b0c0d0e0f10-0102030405060708-01"
+	for _, tc := range []struct {
+		name, parent string
+		remote       bool
+	}{
+		{name: "valid", parent: traceparent, remote: true},
+		{name: "absent"},
+		{name: "malformed", parent: "malformed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			provider, recorder := newTestTracerProvider()
+			service := newTraceProbeService()
+			addr := startTestServerWithService(t, ServerConfig{TracerProvider: provider}, service)
+			conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if tc.parent != "" {
+				ctx = metadata.AppendToOutgoingContext(
+					ctx,
+					"traceparent",
+					tc.parent,
+					"tracestate",
+					"vendor=value",
+					"baggage",
+					"test=value",
+				)
+			}
+			client := agentv1.NewAgentServiceClient(conn)
+			response, err := client.ScrapeEvents(ctx, &agentv1.ScrapeEventsRequest{})
+			require.NoError(t, err)
+			require.Len(t, response.GetEvents(), 1)
+			span := requireScrapeRPCSpan(t, recorder, trace.SpanKindServer, "OK")
+			parent := span.Parent()
+			if tc.remote {
+				require.True(t, parent.IsRemote())
+				require.True(t, parent.IsSampled())
+				require.Equal(t, "0102030405060708090a0b0c0d0e0f10", parent.TraceID().String())
+				require.Equal(t, "0102030405060708", parent.SpanID().String())
+				require.Equal(t, "vendor=value", parent.TraceState().String())
+			} else {
+				require.False(t, parent.IsValid())
+			}
+			require.Zero(t, baggage.FromContext(<-service.scrapeContext).Len())
+
+			statusCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("traceparent", traceparent))
+			_, err = client.GetStatus(statusCtx, &agentv1.GetStatusRequest{})
+			require.NoError(t, err)
+			require.False(t, trace.SpanContextFromContext(<-service.statusContext).IsValid())
+			require.Len(t, recorder.Started(), 1)
+		})
+	}
+}
+
+type traceProbeService struct {
+	stubService
+
+	scrapeContext, statusContext chan context.Context
+}
+
+func newTraceProbeService() traceProbeService {
+	return traceProbeService{scrapeContext: make(chan context.Context, 1), statusContext: make(chan context.Context, 1)}
+}
+
+func (s traceProbeService) ScrapeEvents(
+	ctx context.Context,
+	req *agentv1.ScrapeEventsRequest,
+) (*agentv1.ScrapeEventsResponse, error) {
+	s.scrapeContext <- ctx
+	return s.stubService.ScrapeEvents(ctx, req)
+}
+
+func (s traceProbeService) GetStatus(
+	ctx context.Context,
+	_ *agentv1.GetStatusRequest,
+) (*agentv1.GetStatusResponse, error) {
+	s.statusContext <- ctx
+	return &agentv1.GetStatusResponse{}, nil
+}
+
+func newTestTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRecorder) {
+	recorder := tracetest.NewSpanRecorder()
+	return sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	), recorder
+}
+
+func requireScrapeRPCSpan(
+	t *testing.T,
+	recorder *tracetest.SpanRecorder,
+	kind trace.SpanKind,
+	status string,
+) sdktrace.ReadOnlySpan {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(recorder.Ended()) > 0 }, time.Second, time.Millisecond)
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	span := spans[0]
+	method := strings.TrimPrefix(agentv1.AgentService_ScrapeEvents_FullMethodName, "/")
+	require.Equal(t, method, span.Name())
+	require.Equal(t, kind, span.SpanKind())
+	attrs := attribute.NewSet(span.Attributes()...)
+	for _, want := range []attribute.KeyValue{semconv.RPCMethod(method), semconv.RPCSystemNameGRPC, semconv.RPCStatusCode(status)} {
+		got, ok := attrs.Value(want.Key)
+		require.True(t, ok, "RPC span lacks %s", want.Key)
+		require.Equal(t, want.Value, got)
+	}
+	return span
+}
+
 func TestServerShutdownNotBlockedByPendingConnection(t *testing.T) {
 	t.Parallel()
 
@@ -120,8 +243,13 @@ func TestServerShutdownNotBlockedByPendingConnection(t *testing.T) {
 
 func startTestServer(t *testing.T, conf ServerConfig) string {
 	t.Helper()
+	return startTestServerWithService(t, conf, stubService{})
+}
 
-	srv, err := NewServer(conf, stubService{}, slog.New(slog.DiscardHandler))
+func startTestServerWithService(t *testing.T, conf ServerConfig, service agentv1.AgentServiceServer) string {
+	t.Helper()
+
+	srv, err := NewServer(conf, service, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
