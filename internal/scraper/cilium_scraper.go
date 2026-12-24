@@ -35,6 +35,7 @@ type CiliumScraperConfig struct {
 	// A nil CertSource means the hop runs in plaintext.
 	CertSource    certsource.Source
 	TLSServerName string
+	TLSMode       certsource.Mode
 }
 
 type CiliumScraper struct {
@@ -76,13 +77,7 @@ func (s *CiliumScraper) dialOptions(ctx context.Context) ([]grpc.DialOption, err
 	if err != nil {
 		return nil, err
 	}
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
-
-	// gRPC overwrites tls.Config.ServerName with the channel authority, so the override must be the authority.
-	if s.CertSource != nil && s.TLSServerName != "" {
-		opts = append(opts, grpc.WithAuthority(s.TLSServerName))
-	}
-	return opts, nil
+	return streamDialOptions(creds, s.TLSServerName), nil
 }
 
 func (s *CiliumScraper) newHubbleClient(ctx context.Context) (hubbleObserver.ObserverClient, *grpc.ClientConn, error) {
@@ -105,13 +100,13 @@ func (s *CiliumScraper) Start(ctx context.Context) error {
 	return runStreamWithReconnect(ctx, s.Logger, "Cilium", s.stream)
 }
 
-func (s *CiliumScraper) stream(ctx context.Context, successfulConnection *bool) error {
-	*successfulConnection = false
+func (s *CiliumScraper) connect(
+	ctx context.Context,
+) (*grpc.ClientConn, grpc.ServerStreamingClient[hubbleObserver.GetFlowsResponse], error) {
 	client, conn, err := s.newHubbleClient(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create Hubble client: %w", err)
+		return nil, nil, fmt.Errorf("failed to create Hubble client: %w", err)
 	}
-	defer conn.Close()
 
 	req := &hubbleObserver.GetFlowsRequest{
 		Number:    0,
@@ -120,8 +115,19 @@ func (s *CiliumScraper) stream(ctx context.Context, successfulConnection *bool) 
 	}
 	innerClient, err := client.GetFlows(ctx, req)
 	if err != nil {
-		return fmt.Errorf("failed to get flows from Hubble: %w", err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("failed to get flows from Hubble: %w", err)
 	}
+	return conn, innerClient, nil
+}
+
+func (s *CiliumScraper) stream(ctx context.Context, successfulConnection *bool) error {
+	*successfulConnection = false
+	conn, innerClient, err := traceConnect(ctx, types.ProviderCilium, s.Endpoint, s.TLSMode, s.connect)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 
 	for {
 		flow, recvErr := innerClient.Recv()
