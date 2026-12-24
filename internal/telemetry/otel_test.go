@@ -357,14 +357,24 @@ func TestSetupAgentTracingExportsOnlyTraces(t *testing.T) {
 
 func TestSetupAgentTracingRejectsInvalidConfiguration(t *testing.T) {
 	for _, tc := range []struct {
-		name, endpoint, protocol, wantErr string
+		name, endpoint, protocol, certificateEnv, wantErr string
 	}{
-		{"endpoint", "collector:4317", "grpc", "invalid OTLP endpoint"},
-		{"protocol", "http://127.0.0.1:1", "not-otlp", "unsupported protocol"},
+		{"endpoint", "collector:4317", "grpc", "", "invalid OTLP endpoint"},
+		{"protocol", "http://127.0.0.1:1", "not-otlp", "", "unsupported protocol"},
+		{
+			"exporter",
+			"http://127.0.0.1:1",
+			"http/protobuf",
+			"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+			"creating OTLP trace exporter",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(envOTLPEndpoint, tc.endpoint)
 			t.Setenv(envOTLPProtocol, tc.protocol)
+			if tc.certificateEnv != "" {
+				t.Setenv(tc.certificateEnv, newTestCertificates(t).caPath)
+			}
 			assertOTelGlobalsUnchanged(t)
 			provider, shutdown, err := SetupAgentTracing(t.Context(), "network-enforcer-agent", "v1.2.3")
 			require.ErrorContains(t, err, tc.wantErr)

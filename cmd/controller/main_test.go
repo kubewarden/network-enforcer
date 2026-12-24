@@ -39,9 +39,13 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
+	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
+	"github.com/kubewarden/network-enforcer/internal/scraper"
+	"github.com/kubewarden/network-enforcer/internal/types"
 )
 
 // stubManager only implements GetAPIReader for newProviderCertSource tests.
@@ -426,4 +430,38 @@ func TestNewAgentClientFactory(t *testing.T) {
 			require.NotNil(t, factory)
 		})
 	}
+}
+
+func TestRunWiresAgentTracerProvider(t *testing.T) {
+	restoreMetricTestGlobals(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "network-enforcer", "templates", "crd")},
+		ErrorIfCRDPathMissing: true,
+	}
+	_, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(kubeconfig, testEnv.KubeConfig, 0o600))
+	t.Setenv("KUBECONFIG", kubeconfig)
+
+	conf := &config{
+		provider: providerConfig{name: string(types.ProviderIstio)},
+		agent: agentConfig{
+			mtlsEnabled:    true,
+			certDirPath:    filepath.Join(t.TempDir(), "missing"),
+			namespace:      "default",
+			grpcPort:       scraper.DefaultAgentGRPCPort,
+			pollInterval:   scraper.DefaultAgentPollInterval,
+			scrapeTimeout:  scraper.DefaultAgentScrapeTimeout,
+			maxInFlight:    scraper.DefaultAgentMaxInFlight,
+			maxRecvMsgSize: grpcexporter.DefaultAgentMaxRecvMsgSize,
+		},
+		metrics:   metricsConf{Addr: "0"},
+		probeAddr: "0",
+	}
+	err = run(slog.New(slog.DiscardHandler), conf)
+	require.ErrorContains(t, err, "unable to create agent client factory")
 }

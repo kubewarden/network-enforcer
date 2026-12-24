@@ -335,6 +335,7 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			events: []*agentv1.Event{
 				nil, {}, {Kind: &agentv1.Event_Learn{}}, {Kind: &agentv1.Event_Policy{}},
 				{Kind: (*agentv1.Event_Learn)(nil)}, {Kind: (*agentv1.Event_Policy)(nil)},
+				typedPolicy(agentv1.PolicyMode_POLICY_MODE_UNSPECIFIED, nil, nil),
 				typedPolicy(agentv1.PolicyMode(99), nil, nil),
 			},
 			types: nil,

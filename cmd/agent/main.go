@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/kubewarden/network-enforcer/internal/agentbuffer"
@@ -125,8 +126,12 @@ func validateAgentArgumentBoundary(args []string) error {
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if exitCode := agentMain(os.Args[1:], logger); exitCode != 0 {
-		os.Exit(exitCode)
+	runMain(os.Args[1:], logger, os.Exit)
+}
+
+func runMain(args []string, logger *slog.Logger, exit func(int)) {
+	if exitCode := agentMain(args, logger); exitCode != 0 {
+		exit(exitCode)
 	}
 }
 
@@ -147,23 +152,8 @@ func agentMain(args []string, logger *slog.Logger) int {
 		return 1
 	}
 
-	tracerProvider, shutdown, err := telemetry.SetupAgentTracing(
-		context.Background(),
-		"network-enforcer-agent",
-		agentVersion(),
-	)
-	if err != nil {
-		logger.Warn("Could not initialize agent tracing", "error", err)
-		tracerProvider = tracenoop.NewTracerProvider()
-		shutdown = func(context.Context) error { return nil }
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), agentTelemetryShutdownTimeout)
-		defer cancel()
-		if shutdownErr := shutdown(ctx); shutdownErr != nil {
-			logger.WarnContext(ctx, "Could not shut down agent tracing", "error", shutdownErr)
-		}
-	}()
+	tracerProvider, shutdown := setupAgentTracing(logger)
+	defer shutdownAgentTracing(logger, shutdown)
 
 	cfg := tailer.Config{
 		Include: []string{options.logGlob},
@@ -200,8 +190,33 @@ func agentMain(args []string, logger *slog.Logger) int {
 	return exitCode
 }
 
+func setupAgentTracing(logger *slog.Logger) (trace.TracerProvider, telemetry.ShutdownFunc) {
+	tracerProvider, shutdown, err := telemetry.SetupAgentTracing(
+		context.Background(),
+		"network-enforcer-agent",
+		agentVersion(),
+	)
+	if err != nil {
+		logger.Warn("Could not initialize agent tracing", "error", err)
+		return tracenoop.NewTracerProvider(), func(context.Context) error { return nil }
+	}
+	return tracerProvider, shutdown
+}
+
+func shutdownAgentTracing(logger *slog.Logger, shutdown telemetry.ShutdownFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), agentTelemetryShutdownTimeout)
+	defer cancel()
+	if shutdownErr := shutdown(ctx); shutdownErr != nil {
+		logger.WarnContext(ctx, "Could not shut down agent tracing", "error", shutdownErr)
+	}
+}
+
 func agentVersion() string {
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "(devel)" {
+	return versionFromBuildInfo(debug.ReadBuildInfo())
+}
+
+func versionFromBuildInfo(info *debug.BuildInfo, ok bool) string {
+	if ok && info != nil && info.Main.Version != "(devel)" {
 		return info.Main.Version
 	}
 	return ""
