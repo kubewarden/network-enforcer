@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	pb "github.com/kubewarden/network-enforcer/internal/scraper/goldmane"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
 	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
@@ -39,6 +43,7 @@ type CalicoScraperConfig struct {
 	// Material is re-read on every dial so CA rotation is picked up on reconnect.
 	CertSource    certsource.Source
 	TLSServerName string
+	TLSMode       certsource.Mode
 }
 
 type CalicoScraper struct {
@@ -75,12 +80,7 @@ func (s *CalicoScraper) dialOptions(ctx context.Context) ([]grpc.DialOption, err
 	}
 	s.Logger.InfoContext(ctx, "Using TLS credentials for Goldmane connection", "serverName", serverName)
 
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
-	// gRPC overwrites tls.Config.ServerName with the channel authority, so the override must be the authority.
-	if s.TLSServerName != "" {
-		opts = append(opts, grpc.WithAuthority(s.TLSServerName))
-	}
-	return opts, nil
+	return streamDialOptions(creds, s.TLSServerName), nil
 }
 
 func (s *CalicoScraper) newGoldmaneClient(ctx context.Context) (*grpc.ClientConn, error) {
@@ -95,17 +95,13 @@ func (s *CalicoScraper) newGoldmaneClient(ctx context.Context) (*grpc.ClientConn
 	return conn, nil
 }
 
-func (s *CalicoScraper) stream(ctx context.Context, successfulConnection *bool) error {
-	*successfulConnection = false
+func (s *CalicoScraper) connect(
+	ctx context.Context,
+) (*grpc.ClientConn, grpc.ServerStreamingClient[pb.FlowResult], error) {
 	conn, err := s.newGoldmaneClient(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create Goldmane client: %w", err)
+		return nil, nil, fmt.Errorf("failed to create Goldmane client: %w", err)
 	}
-	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
-			s.Logger.WarnContext(ctx, "Failed to close Goldmane connection", "error", closeErr)
-		}
-	}()
 
 	req := &pb.FlowStreamRequest{
 		StartTimeGte: 0,
@@ -118,8 +114,23 @@ func (s *CalicoScraper) stream(ctx context.Context, successfulConnection *bool) 
 	s.Logger.InfoContext(ctx, "Starting to watch Calico flows from Goldmane")
 	innerClient, err := pb.NewFlowsClient(conn).Stream(ctx, req)
 	if err != nil {
-		return fmt.Errorf("failed to stream flows from Goldmane: %w", err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("failed to stream flows from Goldmane: %w", err)
 	}
+	return conn, innerClient, nil
+}
+
+func (s *CalicoScraper) stream(ctx context.Context, successfulConnection *bool) error {
+	*successfulConnection = false
+	conn, innerClient, err := traceConnect(ctx, types.ProviderCalico, s.Endpoint, s.TLSMode, s.connect)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			s.Logger.WarnContext(ctx, "Failed to close Goldmane connection", "error", closeErr)
+		}
+	}()
 
 	for {
 		flowResult, recvErr := innerClient.Recv()
@@ -135,6 +146,11 @@ func (s *CalicoScraper) stream(ctx context.Context, successfulConnection *bool) 
 }
 
 func (s *CalicoScraper) handleFlow(ctx context.Context, flowResult *pb.FlowResult) {
+	ctx, span := telemetry.Tracer(tracerScope).Start(ctx, spanNameAggregate,
+		trace.WithAttributes(attribute.String("provider", string(types.ProviderCalico))),
+	)
+	defer span.End()
+
 	s.Instruments.RecordFlow(ctx, types.ProviderCalico)
 	dumpFlow(ctx, s.Logger, s.FlowDumperBuffer, flowResult)
 
@@ -142,6 +158,7 @@ func (s *CalicoScraper) handleFlow(ctx context.Context, flowResult *pb.FlowResul
 	switch result.outcome {
 	case processFlowOutcomeSkip:
 	case processFlowOutcomeError:
+		span.SetStatus(codes.Error, result.err.Error())
 		s.Logger.ErrorContext(ctx, "Failed to process flow",
 			"flow", flowResult,
 			"error", result.err,

@@ -11,10 +11,26 @@ import (
 	"time"
 
 	retry "github.com/avast/retry-go/v5"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/kubewarden/network-enforcer/internal/certsource"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
+	"github.com/kubewarden/network-enforcer/internal/types"
+)
+
+const (
+	tracerScope       = "internal/scraper"
+	spanNameConnect   = "scraper.connect"
+	spanNameAggregate = "scraper.aggregate"
 )
 
 func isContextCancellation(err error) bool {
@@ -32,6 +48,47 @@ func resolveTLSServerName(endpoint, override, peer string) (string, error) {
 		return "", fmt.Errorf("invalid %s endpoint %q: %w", peer, endpoint, err)
 	}
 	return host, nil
+}
+
+// streamDialOptions returns the dial options for a flow stream.
+// If authority is empty, gRPC uses the endpoint host.
+func streamDialOptions(creds credentials.TransportCredentials, authority string) []grpc.DialOption {
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		// The filter stops the span for the long-lived stream. The handler still sends the trace context.
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithFilter(func(*stats.RPCTagInfo) bool { return false }),
+		)),
+	}
+	// gRPC overwrites tls.Config.ServerName with the channel authority, so the override must be the authority.
+	if authority != "" {
+		opts = append(opts, grpc.WithAuthority(authority))
+	}
+	return opts
+}
+
+func traceConnect[T any](
+	ctx context.Context,
+	provider types.Provider,
+	endpoint string,
+	tlsMode certsource.Mode,
+	connect func(context.Context) (*grpc.ClientConn, grpc.ServerStreamingClient[T], error),
+) (*grpc.ClientConn, grpc.ServerStreamingClient[T], error) {
+	ctx, span := telemetry.Tracer(tracerScope).Start(ctx, spanNameConnect,
+		trace.WithAttributes(
+			attribute.String("provider", string(provider)),
+			attribute.String("endpoint", endpoint),
+			attribute.String("tls_mode", string(tlsMode)),
+		),
+	)
+	defer span.End()
+
+	conn, stream, err := connect(ctx)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return conn, stream, err
 }
 
 func runStreamWithReconnect(
