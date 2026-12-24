@@ -68,9 +68,11 @@ in the cluster. The
 [Quick Start](https://docs.kubewarden.io/network-enforcer/latest/en/installation/quickstart.html)
 shows how to install them.
 
-The chart does not deploy an OpenTelemetry collector. The controller exports
-violation events to a collector that you deploy. To turn on the export, set
-`global.otel.endpoint`.
+The chart does not deploy an OpenTelemetry collector. Set `global.otel.endpoint`
+to export controller violation logs, metrics, and Istio scrape traces (batch
+and client RPC spans) to a collector you deploy. Polls can produce spans even
+when no events are drained. Use `OTEL_TRACES_SAMPLER` on the controller to
+control trace volume.
 
 ```sh
 helm repo add kubewarden https://charts.kubewarden.io

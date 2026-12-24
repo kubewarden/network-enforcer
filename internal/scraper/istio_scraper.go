@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +50,7 @@ type IstioScraperConfig struct {
 	Enricher             *istio.Enricher
 	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
 	MetricsRegisterer    prometheus.Registerer
+	TracerProvider       trace.TracerProvider
 }
 
 // IstioScraper converts agent events into the existing learning and policy pipelines.

@@ -123,6 +123,33 @@ func Setup(
 	return logger, clientProvider, newShutdown(unregister, shutdowns...), nil
 }
 
+func SetupAgentTracing(
+	ctx context.Context,
+	serviceName, serviceVersion string,
+) (trace.TracerProvider, ShutdownFunc, error) {
+	endpoint := os.Getenv(envOTLPEndpoint)
+	if endpoint == "" {
+		return tracenoop.NewTracerProvider(), func(context.Context) error { return nil }, nil
+	}
+	if err := otlp.ValidateEndpoint(endpoint); err != nil {
+		return nil, nil, err
+	}
+	protocol, err := otlp.Parse(os.Getenv(envOTLPProtocol))
+	if err != nil {
+		return nil, nil, err
+	}
+	res := buildResource(ctx, serviceName, serviceVersion)
+	exporter, err := newTraceExporter(ctx, protocol)
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating OTLP trace exporter: %w", err)
+	}
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(sdktrace.NewBatchSpanProcessor(exporter)),
+		sdktrace.WithResource(res),
+	)
+	return provider, newShutdown(nil, provider.Shutdown), nil
+}
+
 type otlpSignals struct {
 	logger         otellog.Logger
 	logProvider    *sdklog.LoggerProvider

@@ -12,6 +12,13 @@ func Tracer(pkgPath string) trace.Tracer {
 	return otel.Tracer(scopeName(pkgPath))
 }
 
+func TracerFor(provider trace.TracerProvider, pkgPath string) trace.Tracer {
+	if provider == nil {
+		return Tracer(pkgPath)
+	}
+	return provider.Tracer(scopeName(pkgPath))
+}
+
 func Meter(pkgPath string) metric.Meter {
 	return otel.Meter(scopeName(pkgPath))
 }

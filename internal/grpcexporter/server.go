@@ -10,6 +10,8 @@ import (
 	"net"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
@@ -31,6 +33,7 @@ type ServerConfig struct {
 	// ExpectedClientSAN pins the controller identity the client must present.
 	// Empty keeps chain-only verification.
 	ExpectedClientSAN string
+	TracerProvider    trace.TracerProvider
 }
 
 // Server serves the agent's [agentv1.AgentServiceServer] over gRPC.
@@ -111,7 +114,10 @@ func (s *Server) serverOptions() ([]grpc.ServerOption, error) {
 	// connections. Without a bound, a client that opens a socket and sends
 	// nothing keeps shutdown blocked past the pod termination grace period. The
 	// bound applies to the TLS handshake and the plaintext preface.
-	opts := []grpc.ServerOption{grpc.ConnectionTimeout(gracefulStopTimeout)}
+	opts := []grpc.ServerOption{
+		grpc.ConnectionTimeout(gracefulStopTimeout),
+		grpc.StatsHandler(newScrapeStatsHandler(otelgrpc.NewServerHandler, s.conf.TracerProvider)),
+	}
 
 	if !s.conf.MTLSEnabled {
 		return opts, nil

@@ -65,7 +65,9 @@ because resolving peer addresses to workloads and correlating flows to policies 
 the informer caches the controller already runs, and RFC 0005 puts attribution in one
 place. Replicating those caches onto every node would multiply API watch traffic to feed
 a single leader. Unlike runtime-enforcer, the network-enforcer agent does not emit OTel
-logs itself; the controller emits the enriched events.
+logs itself; the controller emits the enriched events. The agent can explicitly
+opt in to trace export for scrape server RPC spans only. Enriched event telemetry
+remains controller-owned.
 
 Enrichment runs when an event is processed, not when it was observed, so a recycled peer
 address can resolve to the workload that replaced it. There is no age limit: on a quiet

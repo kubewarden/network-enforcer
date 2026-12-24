@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -408,4 +411,72 @@ func TestRunTailsAndStops(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []string{"2026-10-29T13:00:00.000000001Z stdout F hello"}, got)
+}
+
+func TestAgentMainExitCodes(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.DiscardHandler)
+	require.Equal(t, 0, agentMain([]string{"--help"}, logger))
+	require.Equal(t, invalidArgumentExitCode, agentMain([]string{"unexpected"}, logger))
+	require.Equal(
+		t,
+		1,
+		agentMain([]string{"--grpc-mtls-cert-dir=" + filepath.Join(t.TempDir(), "missing")}, logger),
+	)
+}
+
+func TestAgentMainRunsUntilServerError(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint string
+	}{
+		{name: "tracing disabled"},
+		{name: "invalid tracing endpoint", endpoint: "collector:4317"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
+			exitCode := agentMain([]string{
+				"--grpc-mtls-enabled=false",
+				"--grpc-port=99999",
+				"--log-glob=" + filepath.Join(t.TempDir(), "*.log"),
+				"--poll-interval=10ms",
+			}, slog.New(slog.DiscardHandler))
+			require.Equal(t, 1, exitCode)
+		})
+	}
+}
+
+func TestShutdownAgentTracingLogsError(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	shutdownAgentTracing(logger, func(context.Context) error { return errors.New("shutdown failed") })
+	require.Contains(t, buf.String(), "Could not shut down agent tracing")
+}
+
+func TestVersionFromBuildInfo(t *testing.T) {
+	t.Parallel()
+	require.Equal(
+		t,
+		"v1.2.3",
+		versionFromBuildInfo(&debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}}, true),
+	)
+	require.Empty(t, versionFromBuildInfo(&debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, true))
+	require.Empty(t, versionFromBuildInfo(nil, false))
+	require.Empty(t, versionFromBuildInfo(nil, true))
+	_ = agentVersion()
+}
+
+func TestRunMainExitsWithAgentCode(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	var got int
+	runMain([]string{"unexpected"}, logger, func(code int) { got = code })
+	require.Equal(t, invalidArgumentExitCode, got)
+	runMain([]string{"--help"}, logger, func(int) { t.Fatal("exit must not be called") })
+
+	originalArgs := os.Args
+	t.Cleanup(func() {
+		os.Args = originalArgs //nolint:reassign // restore arguments after testing main
+	})
+	os.Args = []string{"network-enforcer-agent", "--help"} //nolint:reassign // invoke main without a subprocess
+	main()
 }

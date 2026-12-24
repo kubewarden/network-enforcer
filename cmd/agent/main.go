@@ -24,21 +24,27 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+
 	"github.com/kubewarden/network-enforcer/internal/agentbuffer"
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
 	"github.com/kubewarden/network-enforcer/internal/tailer"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
 )
 
 const (
-	defaultLogGlob          = "/var/log/pods/istio-system_ztunnel-*/{ztunnel,istio-proxy}/*.log"
-	defaultPollInterval     = 200 * time.Millisecond
-	defaultGRPCPort         = 50052
-	invalidArgumentExitCode = 2
+	defaultLogGlob                = "/var/log/pods/istio-system_ztunnel-*/{ztunnel,istio-proxy}/*.log"
+	defaultPollInterval           = 200 * time.Millisecond
+	defaultGRPCPort               = 50052
+	invalidArgumentExitCode       = 2
+	agentTelemetryShutdownTimeout = 2 * time.Second
 )
 
 type agentOptions struct {
@@ -120,21 +126,34 @@ func validateAgentArgumentBoundary(args []string) error {
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	options, err := parseAgentArgs(os.Args[1:])
+	runMain(os.Args[1:], logger, os.Exit)
+}
+
+func runMain(args []string, logger *slog.Logger, exit func(int)) {
+	if exitCode := agentMain(args, logger); exitCode != 0 {
+		exit(exitCode)
+	}
+}
+
+func agentMain(args []string, logger *slog.Logger) int {
+	options, err := parseAgentArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
-		return
+		return 0
 	}
 	if err != nil {
 		logger.Error("Invalid agent arguments", "err", err)
-		os.Exit(invalidArgumentExitCode)
+		return invalidArgumentExitCode
 	}
 
 	// Check the mounted material before the agent serves anything.
 	// ref: https://github.com/kubewarden/network-enforcer/issues/641
 	if tlsErr := validateGRPCTLS(options.grpcTLSEnabled, options.grpcCertDir); tlsErr != nil {
 		logger.Error("Invalid gRPC mTLS material", "err", tlsErr)
-		os.Exit(1)
+		return 1
 	}
+
+	tracerProvider, shutdown := setupAgentTracing(logger)
+	defer shutdownAgentTracing(logger, shutdown)
 
 	cfg := tailer.Config{
 		Include: []string{options.logGlob},
@@ -151,10 +170,11 @@ func main() {
 		MTLSEnabled:       options.grpcTLSEnabled,
 		CertDirPath:       options.grpcCertDir,
 		ExpectedClientSAN: options.grpcExpectedClientSAN,
+		TracerProvider:    tracerProvider,
 	}, buffer, logger)
 	if err != nil {
 		logger.Error("Failed to build agent gRPC server", "err", err)
-		os.Exit(1)
+		return 1
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -167,9 +187,39 @@ func main() {
 	}
 	logger.Info("Stopped agent")
 	stop()
-	if exitCode != 0 {
-		os.Exit(exitCode)
+	return exitCode
+}
+
+func setupAgentTracing(logger *slog.Logger) (trace.TracerProvider, telemetry.ShutdownFunc) {
+	tracerProvider, shutdown, err := telemetry.SetupAgentTracing(
+		context.Background(),
+		"network-enforcer-agent",
+		agentVersion(),
+	)
+	if err != nil {
+		logger.Warn("Could not initialize agent tracing", "error", err)
+		return tracenoop.NewTracerProvider(), func(context.Context) error { return nil }
 	}
+	return tracerProvider, shutdown
+}
+
+func shutdownAgentTracing(logger *slog.Logger, shutdown telemetry.ShutdownFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), agentTelemetryShutdownTimeout)
+	defer cancel()
+	if shutdownErr := shutdown(ctx); shutdownErr != nil {
+		logger.WarnContext(ctx, "Could not shut down agent tracing", "error", shutdownErr)
+	}
+}
+
+func agentVersion() string {
+	return versionFromBuildInfo(debug.ReadBuildInfo())
+}
+
+func versionFromBuildInfo(info *debug.BuildInfo, ok bool) string {
+	if ok && info != nil && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return ""
 }
 
 // run keeps the tailer running for the lifetime of the server.
