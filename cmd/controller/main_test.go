@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,12 +31,18 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -46,6 +53,7 @@ import (
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
 	"github.com/kubewarden/network-enforcer/internal/scraper"
 	"github.com/kubewarden/network-enforcer/internal/types"
+	agentv1 "github.com/kubewarden/network-enforcer/proto/agent/v1"
 )
 
 // stubManager only implements GetAPIReader for newProviderCertSource tests.
@@ -464,4 +472,50 @@ func TestRunWiresAgentTracerProvider(t *testing.T) {
 	}
 	err = run(slog.New(slog.DiscardHandler), conf)
 	require.ErrorContains(t, err, "unable to create agent client factory")
+}
+
+type testAgentService struct {
+	agentv1.UnimplementedAgentServiceServer
+}
+
+func (testAgentService) ScrapeEvents(
+	context.Context,
+	*agentv1.ScrapeEventsRequest,
+) (*agentv1.ScrapeEventsResponse, error) {
+	return &agentv1.ScrapeEventsResponse{Events: []*agentv1.Event{{RawRecord: []byte("event")}}}, nil
+}
+
+func TestNewAgentClientFactoryRecordsScrapeSpanWithConfiguredProvider(t *testing.T) {
+	restoreMetricTestGlobals(t)
+	otel.SetTracerProvider(tracenoop.NewTracerProvider())
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	agentv1.RegisterAgentServiceServer(server, testAgentService{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	factory, err := newAgentClientFactory(&config{agent: agentConfig{mtlsEnabled: false}}, provider)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := factory.Dial(ctx, listener.Addr().String(), "agent-pod")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	events, err := client.ScrapeEvents(ctx)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+
+	require.Eventually(t, func() bool { return len(recorder.Ended()) == 1 }, time.Second, time.Millisecond)
+	span := recorder.Ended()[0]
+	require.Equal(t, strings.TrimPrefix(agentv1.AgentService_ScrapeEvents_FullMethodName, "/"), span.Name())
+	require.Equal(t, trace.SpanKindClient, span.SpanKind())
 }
