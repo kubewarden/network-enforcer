@@ -18,8 +18,8 @@ github.com/cenkalti/backoff/v7 v7.0.3 h1:oJlXCmDgfNcGYViwioz1cZ1kHebejP4OLfJ/gqM
 github.com/cenkalti/backoff/v7 v7.0.3/go.mod h1:qcKBGwsu4hpxHtQ8tWYsQ+ifzx2+sS+Xx/3jfe30lI8=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
-github.com/cilium/cilium v1.20.5 h1:kqhMiKzzcSm6rScvoNW4E6Ev3qoXR9xsxiBhNGucNn4=
-github.com/cilium/cilium v1.20.5/go.mod h1:RdZZIldh4mL0pqe4wDMm9fPF+E+k65NAm0dk9gQWU8w=
+github.com/cilium/cilium v1.20.6 h1:PqVtdSpw5di87wZSrGuX/AS4sMWp9wg53YWVDThOhiQ=
+github.com/cilium/cilium v1.20.6/go.mod h1:iJ1TojQrbpkH/a7dNgf06a0rATh2A5DXiJt0Q+Zh/9Y=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -306,10 +306,10 @@ gopkg.in/evanphx/json-patch.v4 v4.13.0 h1:czT3CmqEaQ1aanPc5SdlgQrrEIb8w/wwCvWWnf
 gopkg.in/evanphx/json-patch.v4 v4.13.0/go.mod h1:p8EYWUEYMpynmqDbY58zCKCFZw8pRWMG4EsWvDvM72M=
 gopkg.in/inf.v0 v0.9.1 h1:73M5CoZyi3ZLMOyDlQh031Cx6N9NDJ2Vvfl76EDAgDc=
 gopkg.in/inf.v0 v0.9.1/go.mod h1:cWUDdTG/fYaXco+Dcufb5Vnc6Gp2YChqWtbxRZE0mXw=
-istio.io/api v1.32.1 h1:smoH1LsLI03zNgZletPJD2WJCqYsAmxYs/a5RT/WXC4=
-istio.io/api v1.32.1/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
-istio.io/client-go v1.32.1 h1:v8g2wnOjvdshs9La20pAs8dkS7TXydhXqNuDTARk46E=
-istio.io/client-go v1.32.1/go.mod h1:+djqboGUc3kpfKJGaUE9N076VgmVRCz+Aikw9BPNsaY=
+istio.io/api v1.32.2 h1:Yg9XOMGcyB8RlpmLsWxqq02+B9wJi5S0+TMr261iBbc=
+istio.io/api v1.32.2/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
+istio.io/client-go v1.32.2 h1:iaDWXEwHoggIdfwd1fLd9HWgCi1C3xjGJxfFAVawik4=
+istio.io/client-go v1.32.2/go.mod h1:etotCih4GNoYlh6AzrZZ4lc3jPwWfRi8F3KeWdXsyOI=
 k8s.io/api v0.37.4 h1:nsUhFkIZbo2sAv1lssWDFpB340LFBkdHbYrkvDBTD50=
 k8s.io/api v0.37.4/go.mod h1:9pfOu8zQ0AkAGy8FFp3cileSGRUrrcuwgq3Rrt6kZUU=
 k8s.io/apiextensions-apiserver v0.37.4 h1:hEf2Z3uoEycl6g+eSRmh9cx+z+S71HSVfzQRmgko48c=
