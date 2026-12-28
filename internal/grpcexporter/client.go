@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
 	"github.com/kubewarden/network-enforcer/internal/tlsutil"
@@ -42,6 +45,7 @@ type AgentFactoryConfig struct {
 	Timeout time.Duration
 	// MaxRecvMsgSize limits each response. Zero uses [DefaultAgentMaxRecvMsgSize].
 	MaxRecvMsgSize int
+	TracerProvider trace.TracerProvider
 }
 
 // AgentClientFactory creates agent clients. It rebuilds transport credentials
@@ -51,6 +55,7 @@ type AgentClientFactory struct {
 	timeout        time.Duration
 	maxRecvMsgSize int
 	source         *certsource.DirSource
+	statsHandler   stats.Handler
 }
 
 // NewAgentClientFactory returns a factory for conf. It checks the cert
@@ -89,6 +94,7 @@ func NewAgentClientFactory(conf AgentFactoryConfig) (*AgentClientFactory, error)
 		timeout:        timeout,
 		maxRecvMsgSize: maxRecvMsgSize,
 		source:         source,
+		statsHandler:   newScrapeStatsHandler(otelgrpc.NewClientHandler, conf.TracerProvider),
 	}, nil
 }
 
@@ -103,6 +109,7 @@ func (f *AgentClientFactory) Dial(ctx context.Context, endpoint, authority strin
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
 		grpc.WithAuthority(authority),
+		grpc.WithStatsHandler(f.statsHandler),
 	}
 	if f.maxRecvMsgSize > 0 {
 		opts = append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(f.maxRecvMsgSize)))

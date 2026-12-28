@@ -76,7 +76,7 @@ func TestClassicEnforcerProducerExportsAlongsideNativeInstruments(t *testing.T) 
 	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "none")
 	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
 
-	_, shutdown, err := setupTelemetry(t.Context(), slog.Default(),
+	_, _, shutdown, err := setupTelemetry(t.Context(), slog.Default(),
 		telemetry.WithPrometheusRegisterer(registry),
 		telemetry.WithMetricProducer(newClassicEnforcerProducer(registry)),
 	)
@@ -137,7 +137,7 @@ func TestMetricWiringUsesConfiguredProviderAndManagerClient(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, securityv1alpha1.AddToScheme(scheme))
 	mgr := &metricWiringManager{client: fake.NewClientBuilder().WithScheme(scheme).Build()}
-	_, shutdown, err := setupTelemetry(
+	_, clientProvider, shutdown, err := setupTelemetry(
 		t.Context(),
 		slog.Default(),
 		telemetry.WithPrometheusRegisterer(ctrlmetrics.Registry),
@@ -148,7 +148,10 @@ func TestMetricWiringUsesConfiguredProviderAndManagerClient(t *testing.T) {
 	require.NoError(t, err)
 	conf := &config{}
 	conf.provider.name, conf.provider.tlsMode = string(types.ProviderCilium), string(certsource.ModeInsecure)
-	require.NoError(t, setupProviderScraper(t.Context(), slog.Default(), mgr, conf, nil, nil, nil, nil, i))
+	require.NoError(
+		t,
+		setupProviderScraper(t.Context(), slog.Default(), mgr, conf, nil, nil, nil, nil, clientProvider, i),
+	)
 	require.Same(t, i, mgr.runnable.(*scraper.CiliumScraper).Instruments)
 
 	proposal := &securityv1alpha1.WorkloadNetworkPolicyProposal{Name: "learned", Namespace: "default"}

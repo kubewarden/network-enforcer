@@ -11,10 +11,18 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
@@ -43,12 +51,14 @@ import (
 type fakeOtelEventLogger struct {
 	embedded.Logger
 
-	emitted []otellog.Record
+	emitted      []otellog.Record
+	spanContexts []trace.SpanContext
 }
 
 func (f *fakeOtelEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool { return true }
-func (f *fakeOtelEventLogger) Emit(_ context.Context, rec otellog.Record) {
+func (f *fakeOtelEventLogger) Emit(ctx context.Context, rec otellog.Record) {
 	f.emitted = append(f.emitted, rec.Clone())
+	f.spanContexts = append(f.spanContexts, trace.SpanContextFromContext(ctx))
 }
 
 func deploymentTarget(name string) securityv1alpha1.WorkloadTargetRef {
@@ -299,6 +309,151 @@ func TestProcessPolicyEventEnrichesAttributionAndPreservesReportedPolicy(t *test
 	require.Empty(t, otherStored.Status.Violations)
 }
 
+func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
+	t.Parallel()
+	protect := typedPolicy(agentv1.PolicyMode_POLICY_MODE_PROTECT, nil, nil)
+	monitor := typedPolicy(agentv1.PolicyMode_POLICY_MODE_MONITOR, nil, nil)
+	learn := &agentv1.Event{Kind: &agentv1.Event_Learn{Learn: &agentv1.LearnEvent{}}}
+	for _, tc := range []struct {
+		name     string
+		events   []*agentv1.Event
+		types    []string
+		logCount int
+	}{
+		{
+			name: "mixed events",
+			events: []*agentv1.Event{
+				protect, monitor, learn, protect, nil, {},
+				{Kind: (*agentv1.Event_Learn)(nil)}, {Kind: (*agentv1.Event_Policy)(nil)},
+				{Kind: &agentv1.Event_Learn{}}, {Kind: &agentv1.Event_Policy{}},
+				typedPolicy(agentv1.PolicyMode(99), nil, nil),
+			},
+			types: []string{"learn", "monitor", "protect"}, logCount: 3,
+		},
+		{
+			name: "malformed only",
+			events: []*agentv1.Event{
+				nil, {}, {Kind: &agentv1.Event_Learn{}}, {Kind: &agentv1.Event_Policy{}},
+				{Kind: (*agentv1.Event_Learn)(nil)}, {Kind: (*agentv1.Event_Policy)(nil)},
+				typedPolicy(agentv1.PolicyMode_POLICY_MODE_UNSPECIFIED, nil, nil),
+				typedPolicy(agentv1.PolicyMode(99), nil, nil),
+			},
+			types: nil,
+		},
+		{name: "empty batch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := &fakeOtelEventLogger{}
+			provider, recorder := newScrapeTestTracerProvider()
+			scraper := NewIstioScraper(IstioScraperConfig{
+				Logger: slog.New(slog.DiscardHandler), ViolationOtelLogger: logger, TracerProvider: provider,
+			})
+			var dialSpan, rpcSpan trace.SpanContext
+			scraper.ConfigurePulling(IstioPullConfig{
+				ScrapeTimeout: time.Second,
+				DialAgent: func(ctx context.Context, _, _ string) (grpcexporter.AgentClientAPI, error) {
+					dialSpan = trace.SpanContextFromContext(ctx)
+					return &scriptedAgentClient{scrape: func(ctx context.Context) ([]*agentv1.Event, error) {
+						rpcSpan = trace.SpanContextFromContext(ctx)
+						return tc.events, nil
+					}}, nil
+				},
+			})
+			worker := &agentWorker{key: k8stypes.NamespacedName{Namespace: "agents", Name: "agent"}}
+			require.NoError(t, scraper.scrapeOnce(t.Context(), worker))
+			span := requireScrapeBatchSpan(t, recorder)
+			require.Equal(t, codes.Unset, span.Status().Code)
+			require.ElementsMatch(t, []attribute.KeyValue{
+				attribute.String("network_enforcer.istio.agent.pod", "agents/agent"),
+				attribute.Int("network_enforcer.istio.scrape.event_count", len(tc.events)),
+				attribute.StringSlice("evt.type", tc.types),
+			}, span.Attributes())
+			require.True(t, span.SpanContext().Equal(dialSpan))
+			require.True(t, span.SpanContext().Equal(rpcSpan))
+			require.Len(t, logger.spanContexts, tc.logCount)
+			for _, logSpan := range logger.spanContexts {
+				require.True(t, span.SpanContext().Equal(logSpan))
+			}
+		})
+	}
+}
+
+func TestScrapeOnceRecordsErrorsButNotWorkerCancellation(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("test failure")
+	rpcCanceled := status.Error(grpccodes.Canceled, "context canceled")
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		dial   bool
+		cancel bool
+		err    error
+	}{
+		{name: "dial error", prefix: "dial agent", dial: true, err: failure},
+		{name: "RPC error", prefix: "scrape events", err: failure},
+		{name: "RPC timeout", prefix: "scrape events", err: context.DeadlineExceeded},
+		{name: "worker cancellation", prefix: "scrape events", cancel: true, err: context.Canceled},
+		{name: "other cancellation", prefix: "scrape events", err: context.Canceled},
+		{name: "worker cancellation during gRPC", prefix: "scrape events", cancel: true, err: rpcCanceled},
+		{name: "gRPC cancellation without worker cancellation", prefix: "scrape events", err: rpcCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			provider, recorder := newScrapeTestTracerProvider()
+			scraper := NewIstioScraper(IstioScraperConfig{TracerProvider: provider})
+			scraper.ConfigurePulling(IstioPullConfig{
+				ScrapeTimeout: time.Second,
+				DialAgent: func(context.Context, string, string) (grpcexporter.AgentClientAPI, error) {
+					if tc.dial {
+						return nil, tc.err
+					}
+					return &scriptedAgentClient{scrape: func(context.Context) ([]*agentv1.Event, error) {
+						if tc.cancel {
+							cancel()
+						}
+						return nil, tc.err
+					}}, nil
+				},
+			})
+			err := scraper.scrapeOnce(ctx, &agentWorker{})
+			require.ErrorIs(t, err, tc.err)
+			require.ErrorContains(t, err, tc.prefix)
+			span := requireScrapeBatchSpan(t, recorder)
+			if tc.cancel {
+				require.Equal(t, codes.Unset, span.Status().Code)
+				require.Empty(t, span.Events())
+				return
+			}
+			require.Equal(t, sdktrace.Status{Code: codes.Error, Description: err.Error()}, span.Status())
+			require.Len(t, span.Events(), 1)
+			require.Equal(t, semconv.ExceptionEventName, span.Events()[0].Name)
+			require.Contains(t, span.Events()[0].Attributes, semconv.ExceptionMessage(err.Error()))
+		})
+	}
+}
+
+func newScrapeTestTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRecorder) {
+	recorder := tracetest.NewSpanRecorder()
+	return sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	), recorder
+}
+
+func requireScrapeBatchSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
+	t.Helper()
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	span := spans[0]
+	require.Equal(t, "istio.agent.scrape", span.Name())
+	require.Equal(t, trace.SpanKindInternal, span.SpanKind())
+	require.Equal(t, "github.com/kubewarden/network-enforcer/internal/scraper", span.InstrumentationScope().Name)
+	return span
+}
+
 type delayedContextReader struct {
 	client.Client
 
@@ -321,8 +476,10 @@ func TestScrapeTimeoutDoesNotCancelProcessingOfDrainedEvents(t *testing.T) {
 	release := make(chan struct{})
 	reader := delayedContextReader{Client: base, contextSeen: contextSeen, release: release}
 	buffer := ringbuf.New[violation.Observation]()
+	provider, recorder := newScrapeTestTracerProvider()
 	scraper := NewIstioScraper(IstioScraperConfig{
 		Logger: slog.New(slog.DiscardHandler), Enricher: istio.NewEnricher(reader), ViolationBuffer: buffer,
+		TracerProvider: provider,
 	})
 	scraper.pull = IstioPullConfig{
 		ScrapeTimeout: 20 * time.Millisecond,
@@ -356,6 +513,8 @@ func TestScrapeTimeoutDoesNotCancelProcessingOfDrainedEvents(t *testing.T) {
 		t.Fatal("event processing did not finish")
 	}
 	require.Len(t, buffer.Drain(), 1)
+	span := requireScrapeBatchSpan(t, recorder)
+	require.True(t, span.SpanContext().Equal(trace.SpanContextFromContext(processingCtx)))
 }
 
 func TestAgentBufferRecordLineToGRPCToIstioScraper(t *testing.T) {

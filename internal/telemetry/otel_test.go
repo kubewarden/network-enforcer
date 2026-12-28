@@ -303,6 +303,97 @@ func TestSetupDisabled(t *testing.T) {
 	require.NoError(t, shutdown(t.Context()))
 }
 
+func TestSetupAgentTracingDisabled(t *testing.T) {
+	clearOTelEnv(t)
+	recv := &otlpReceiver{}
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://"+startOTLPReceiver(t, recv))
+	assertOTelGlobalsUnchanged(t)
+
+	provider, shutdown, err := SetupAgentTracing(t.Context(), "network-enforcer-agent", "v1.2.3")
+	require.NoError(t, err)
+	require.IsType(t, tracenoop.NewTracerProvider(), provider)
+	_, span := TracerFor(provider, "internal/test").Start(t.Context(), "test-span")
+	require.False(t, span.IsRecording())
+	span.End()
+	require.NoError(t, shutdown(t.Context()))
+	require.NoError(t, shutdown(t.Context()))
+	_, traces, _ := recv.snapshot()
+	require.Empty(t, traces)
+}
+
+func TestSetupAgentTracingExportsOnlyTraces(t *testing.T) {
+	clearOTelEnv(t)
+	assertOTelGlobalsUnchanged(t)
+	recv := &otlpReceiver{}
+	t.Setenv(envOTLPEndpoint, "http://"+startOTLPReceiver(t, recv))
+	t.Setenv("K8S_POD_NAMESPACE", "enforcer-system")
+	t.Setenv("K8S_POD_NAME", "agent-abc")
+
+	provider, shutdown, err := SetupAgentTracing(t.Context(), "network-enforcer-agent", "v1.2.3")
+	require.NoError(t, err)
+	_, span := TracerFor(provider, "internal/test").Start(t.Context(), "test-span")
+	span.End()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, shutdown(ctx))
+	require.NoError(t, shutdown(ctx))
+
+	logs, traces, metrics := recv.snapshot()
+	require.Empty(t, logs)
+	require.Empty(t, metrics)
+	require.Len(t, traces, 1)
+	res := traces[0].GetResourceSpans()[0]
+	attrs := protoAttrs(res.GetResource().GetAttributes())
+	require.Equal(t, "network-enforcer-agent", attrs["service.name"])
+	require.Equal(t, "v1.2.3", attrs["service.version"])
+	require.Equal(t, "enforcer-system/agent-abc", attrs["service.instance.id"])
+	require.Equal(t, "agent-abc", attrs["k8s.pod.name"])
+	require.Equal(t, "enforcer-system", attrs["k8s.namespace.name"])
+	scope := res.GetScopeSpans()[0]
+	require.Equal(t, moduleRoot+"/internal/test", scope.GetScope().GetName())
+	require.Len(t, scope.GetSpans(), 1)
+	require.Equal(t, "test-span", scope.GetSpans()[0].GetName())
+}
+
+func TestSetupAgentTracingRejectsInvalidConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, protocol, certificateEnv, wantErr string
+	}{
+		{"endpoint", "collector:4317", "grpc", "", "invalid OTLP endpoint"},
+		{"protocol", "http://127.0.0.1:1", "not-otlp", "", "unsupported protocol"},
+		{
+			"exporter",
+			"http://127.0.0.1:1",
+			"http/protobuf",
+			"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+			"creating OTLP trace exporter",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envOTLPEndpoint, tc.endpoint)
+			t.Setenv(envOTLPProtocol, tc.protocol)
+			if tc.certificateEnv != "" {
+				t.Setenv(tc.certificateEnv, newTestCertificates(t).caPath)
+			}
+			assertOTelGlobalsUnchanged(t)
+			provider, shutdown, err := SetupAgentTracing(t.Context(), "network-enforcer-agent", "v1.2.3")
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Nil(t, provider)
+			require.Nil(t, shutdown)
+		})
+	}
+}
+
+func assertOTelGlobalsUnchanged(t *testing.T) {
+	t.Helper()
+	tp, mp, propagator := otel.GetTracerProvider(), otel.GetMeterProvider(), otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		require.Equal(t, tp, otel.GetTracerProvider())
+		require.Equal(t, mp, otel.GetMeterProvider())
+		require.Equal(t, propagator, otel.GetTextMapPropagator())
+	})
+}
+
 func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 	cases := []struct {
 		name           string

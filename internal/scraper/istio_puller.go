@@ -5,12 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -22,6 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
+	agentv1 "github.com/kubewarden/network-enforcer/proto/agent/v1"
 )
 
 const (
@@ -291,10 +300,21 @@ func (s *IstioScraper) runAgent(ctx context.Context, worker *agentWorker, permit
 	}
 }
 
-func (s *IstioScraper) scrapeOnce(ctx context.Context, worker *agentWorker) error {
-	if err := ctx.Err(); err != nil {
+func (s *IstioScraper) scrapeOnce(ctx context.Context, worker *agentWorker) (err error) {
+	if err = ctx.Err(); err != nil {
 		return err
 	}
+	ctx, span := telemetry.TracerFor(s.TracerProvider, "internal/scraper").Start(ctx, "istio.agent.scrape",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attribute.String("network_enforcer.istio.agent.pod", worker.key.String())),
+	)
+	defer func() {
+		if err != nil && !isScrapeWorkerCancellation(ctx, err) {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	client, err := s.pull.DialAgent(ctx, worker.endpoint, worker.authority)
 	if err != nil {
 		return fmt.Errorf("dial agent: %w", err)
@@ -312,6 +332,12 @@ func (s *IstioScraper) scrapeOnce(ctx context.Context, worker *agentWorker) erro
 	if err != nil {
 		return fmt.Errorf("scrape events: %w", err)
 	}
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.Int("network_enforcer.istio.scrape.event_count", len(events)),
+			attribute.StringSlice("evt.type", scrapeEventTypes(events)),
+		)
+	}
 	for _, event := range events {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -319,6 +345,35 @@ func (s *IstioScraper) scrapeOnce(ctx context.Context, worker *agentWorker) erro
 		s.processEvent(ctx, event)
 	}
 	return nil
+}
+
+func isScrapeWorkerCancellation(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || status.Code(err) == grpccodes.Canceled)
+}
+
+func scrapeEventTypes(events []*agentv1.Event) []string {
+	types := make(map[string]struct{})
+	for _, event := range events {
+		switch kind := event.GetKind().(type) {
+		case *agentv1.Event_Learn:
+			if kind != nil && kind.Learn != nil {
+				types["learn"] = struct{}{}
+			}
+		case *agentv1.Event_Policy:
+			if kind == nil || kind.Policy == nil {
+				continue
+			}
+			switch kind.Policy.GetMode() {
+			case agentv1.PolicyMode_POLICY_MODE_UNSPECIFIED:
+				continue
+			case agentv1.PolicyMode_POLICY_MODE_MONITOR:
+				types["monitor"] = struct{}{}
+			case agentv1.PolicyMode_POLICY_MODE_PROTECT:
+				types["protect"] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(types))
 }
 
 func waitForDelay(ctx context.Context, delay time.Duration) bool {

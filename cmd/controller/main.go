@@ -33,6 +33,7 @@ import (
 	"time"
 
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
@@ -209,12 +210,16 @@ func newProviderCertSource(mgr manager.Manager, conf *config) (certsource.Source
 // newAgentClientFactory builds the controller client for the agent hop.
 // The client certificate is loaded from a mounted directory and reloaded on
 // each dial for rotation.
-func newAgentClientFactory(conf *config) (*grpcexporter.AgentClientFactory, error) {
+func newAgentClientFactory(
+	conf *config,
+	clientProvider trace.TracerProvider,
+) (*grpcexporter.AgentClientFactory, error) {
 	factory, err := grpcexporter.NewAgentClientFactory(grpcexporter.AgentFactoryConfig{
 		MTLSEnabled:    conf.agent.mtlsEnabled,
 		CertDirPath:    conf.agent.certDirPath,
 		Timeout:        conf.agent.scrapeTimeout,
 		MaxRecvMsgSize: conf.agent.maxRecvMsgSize,
+		TracerProvider: clientProvider,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("unable to create agent client factory: %w", err)
@@ -242,13 +247,14 @@ func setupProviderScraper(
 	violationBuffer *ringbuf.Buffer[violation.Observation],
 	flowDumperBuffer *ringbuf.Buffer[json.RawMessage],
 	eventLogger otellog.Logger,
+	clientProvider trace.TracerProvider,
 	instruments *metrics.Instruments,
 ) error {
 	providerName := types.Provider(conf.provider.name)
 	logger.InfoContext(ctx, "Configuring scraper", "provider", providerName)
 	switch providerName {
 	case types.ProviderIstio:
-		factory, err := newAgentClientFactory(conf)
+		factory, err := newAgentClientFactory(conf, clientProvider)
 		if err != nil {
 			return err
 		}
@@ -425,17 +431,17 @@ func setupTelemetry(
 	ctx context.Context,
 	logger *slog.Logger,
 	opts ...telemetry.Option,
-) (otellog.Logger, func(), error) {
-	eventLogger, _, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion(), opts...)
+) (otellog.Logger, trace.TracerProvider, func(), error) {
+	eventLogger, clientProvider, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion(), opts...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
 	if eventLogger != nil {
 		logger.InfoContext(ctx, "OTLP violation telemetry enabled",
 			"endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 			"protocol", os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"))
 	}
-	return eventLogger, func() {
+	return eventLogger, clientProvider, func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), telemetryShutdownTimeout)
 		defer cancel()
 		if sErr := shutdown(shutdownCtx); sErr != nil {
@@ -474,7 +480,7 @@ func run(logger *slog.Logger, conf *config) error {
 		return fmt.Errorf("unable to set up WorkloadNetworkPolicy target indexer: %w", err)
 	}
 
-	eventLogger, shutdownTelemetry, err := setupTelemetry(ctx, logger,
+	eventLogger, clientProvider, shutdownTelemetry, err := setupTelemetry(ctx, logger,
 		telemetry.WithPrometheusRegisterer(ctrlmetrics.Registry),
 		telemetry.WithMetricProducer(newClassicEnforcerProducer(ctrlmetrics.Registry)),
 	)
@@ -482,7 +488,6 @@ func run(logger *slog.Logger, conf *config) error {
 		return err
 	}
 	defer shutdownTelemetry()
-
 	provider := types.Provider(conf.provider.name)
 	instruments, err := newMetricInstruments(mgr.GetClient(), provider)
 	if err != nil {
@@ -536,6 +541,7 @@ func run(logger *slog.Logger, conf *config) error {
 		violationBuffer,
 		flowDumperBuffer,
 		eventLogger,
+		clientProvider,
 		instruments,
 	); err != nil {
 		return err

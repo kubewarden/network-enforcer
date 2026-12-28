@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,18 +31,29 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
+	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
+	"github.com/kubewarden/network-enforcer/internal/scraper"
+	"github.com/kubewarden/network-enforcer/internal/types"
+	agentv1 "github.com/kubewarden/network-enforcer/proto/agent/v1"
 )
 
 // stubManager only implements GetAPIReader for newProviderCertSource tests.
@@ -255,9 +267,10 @@ func TestSetupTelemetryReportsInvalidEndpoint(t *testing.T) {
 	propagator := otel.GetTextMapPropagator()
 	t.Cleanup(func() { otel.SetTextMapPropagator(propagator) })
 
-	logger, shutdown, err := setupTelemetry(t.Context(), slog.Default())
+	logger, clientProvider, shutdown, err := setupTelemetry(t.Context(), slog.Default())
 	require.ErrorContains(t, err, "failed to initialize telemetry: invalid OTLP endpoint")
 	require.Nil(t, logger)
+	require.Nil(t, clientProvider)
 	require.Nil(t, shutdown)
 }
 
@@ -290,10 +303,11 @@ func TestSetupTelemetryFlushesAfterCancellation(t *testing.T) {
 	var output bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	logger, shutdown, err := setupTelemetry(ctx, slog.New(slog.NewTextHandler(&output, nil)))
+	logger, clientProvider, shutdown, err := setupTelemetry(ctx, slog.New(slog.NewTextHandler(&output, nil)))
 	require.NoError(t, err)
 	t.Cleanup(shutdown)
 	require.NotNil(t, logger)
+	require.NotNil(t, clientProvider)
 	require.Contains(t, output.String(), "OTLP violation telemetry enabled")
 
 	var record otellog.Record
@@ -414,7 +428,7 @@ func TestNewAgentClientFactory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			factory, err := newAgentClientFactory(tc.conf)
+			factory, err := newAgentClientFactory(tc.conf, nil)
 			if tc.wantErr {
 				require.Error(t, err)
 				require.Nil(t, factory)
@@ -424,4 +438,84 @@ func TestNewAgentClientFactory(t *testing.T) {
 			require.NotNil(t, factory)
 		})
 	}
+}
+
+func TestRunWiresAgentTracerProvider(t *testing.T) {
+	restoreMetricTestGlobals(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "network-enforcer", "templates", "crd")},
+		ErrorIfCRDPathMissing: true,
+	}
+	_, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(kubeconfig, testEnv.KubeConfig, 0o600))
+	t.Setenv("KUBECONFIG", kubeconfig)
+
+	conf := &config{
+		provider: providerConfig{name: string(types.ProviderIstio)},
+		agent: agentConfig{
+			mtlsEnabled:    true,
+			certDirPath:    filepath.Join(t.TempDir(), "missing"),
+			namespace:      "default",
+			grpcPort:       scraper.DefaultAgentGRPCPort,
+			pollInterval:   scraper.DefaultAgentPollInterval,
+			scrapeTimeout:  scraper.DefaultAgentScrapeTimeout,
+			maxInFlight:    scraper.DefaultAgentMaxInFlight,
+			maxRecvMsgSize: grpcexporter.DefaultAgentMaxRecvMsgSize,
+		},
+		metrics:   metricsConf{Addr: "0"},
+		probeAddr: "0",
+	}
+	err = run(slog.New(slog.DiscardHandler), conf)
+	require.ErrorContains(t, err, "unable to create agent client factory")
+}
+
+type testAgentService struct {
+	agentv1.UnimplementedAgentServiceServer
+}
+
+func (testAgentService) ScrapeEvents(
+	context.Context,
+	*agentv1.ScrapeEventsRequest,
+) (*agentv1.ScrapeEventsResponse, error) {
+	return &agentv1.ScrapeEventsResponse{Events: []*agentv1.Event{{RawRecord: []byte("event")}}}, nil
+}
+
+func TestNewAgentClientFactoryRecordsScrapeSpanWithConfiguredProvider(t *testing.T) {
+	restoreMetricTestGlobals(t)
+	otel.SetTracerProvider(tracenoop.NewTracerProvider())
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	agentv1.RegisterAgentServiceServer(server, testAgentService{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	factory, err := newAgentClientFactory(&config{agent: agentConfig{mtlsEnabled: false}}, provider)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := factory.Dial(ctx, listener.Addr().String(), "agent-pod")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	events, err := client.ScrapeEvents(ctx)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+
+	require.Eventually(t, func() bool { return len(recorder.Ended()) == 1 }, time.Second, time.Millisecond)
+	span := recorder.Ended()[0]
+	require.Equal(t, strings.TrimPrefix(agentv1.AgentService_ScrapeEvents_FullMethodName, "/"), span.Name())
+	require.Equal(t, trace.SpanKindClient, span.SpanKind())
 }

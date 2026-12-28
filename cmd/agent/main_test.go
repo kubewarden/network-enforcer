@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -408,4 +411,75 @@ func TestRunTailsAndStops(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []string{"2026-10-29T13:00:00.000000001Z stdout F hello"}, got)
+}
+
+func TestAgentMainExitCodes(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.DiscardHandler)
+	require.Equal(t, 0, agentMain([]string{"--help"}, logger))
+	require.Equal(t, invalidArgumentExitCode, agentMain([]string{"unexpected"}, logger))
+	require.Equal(
+		t,
+		1,
+		agentMain([]string{"--grpc-mtls-cert-dir=" + filepath.Join(t.TempDir(), "missing")}, logger),
+	)
+}
+
+func TestAgentMainRunsUntilServerError(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint string
+	}{
+		{name: "tracing disabled"},
+		{name: "invalid tracing endpoint", endpoint: "collector:4317"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
+			exitCode := agentMain([]string{
+				"--grpc-mtls-enabled=false",
+				"--grpc-port=99999",
+				"--log-glob=" + filepath.Join(t.TempDir(), "*.log"),
+				"--poll-interval=10ms",
+			}, slog.New(slog.DiscardHandler))
+			require.Equal(t, 1, exitCode)
+		})
+	}
+}
+
+func TestShutdownAgentTracingLogsError(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	shutdownAgentTracing(logger, func(context.Context) error { return errors.New("shutdown failed") })
+	require.Contains(t, buf.String(), "Could not shut down agent tracing")
+}
+
+func TestVersionFromBuildInfo(t *testing.T) {
+	t.Parallel()
+	require.Equal(
+		t,
+		"v1.2.3",
+		versionFromBuildInfo(&debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}}, true),
+	)
+	require.Empty(t, versionFromBuildInfo(&debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, true))
+	require.Empty(t, versionFromBuildInfo(nil, false))
+	require.Empty(t, versionFromBuildInfo(nil, true))
+}
+
+func TestAgentVersion(t *testing.T) {
+	originalVersion := buildVersion
+	t.Cleanup(func() { buildVersion = originalVersion })
+	fallbackVersion := versionFromBuildInfo(debug.ReadBuildInfo())
+
+	for _, tc := range []struct {
+		name, version, want string
+	}{
+		{name: "release build", version: "v1.2.3", want: "v1.2.3"},
+		{name: "development build", version: "dev", want: fallbackVersion},
+		{name: "unset version", want: fallbackVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buildVersion = tc.version
+			require.Equal(t, tc.want, agentVersion())
+		})
+	}
 }
