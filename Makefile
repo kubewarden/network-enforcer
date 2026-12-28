@@ -110,7 +110,7 @@ controller: fmt ## Build controller binary.
 
 .PHONY: agent
 agent: fmt ## Build agent binary.
-	CGO_ENABLED=0 GOOS=linux go build -o bin/agent ./cmd/agent
+	CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.buildVersion=$${VERSION}" -o bin/agent ./cmd/agent
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.

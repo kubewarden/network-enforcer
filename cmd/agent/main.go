@@ -47,6 +47,8 @@ const (
 	agentTelemetryShutdownTimeout = 2 * time.Second
 )
 
+var buildVersion string //nolint:gochecknoglobals // Set by the linker in release builds.
+
 type agentOptions struct {
 	logGlob               string
 	pollInterval          time.Duration
@@ -126,12 +128,8 @@ func validateAgentArgumentBoundary(args []string) error {
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	runMain(os.Args[1:], logger, os.Exit)
-}
-
-func runMain(args []string, logger *slog.Logger, exit func(int)) {
-	if exitCode := agentMain(args, logger); exitCode != 0 {
-		exit(exitCode)
+	if exitCode := agentMain(os.Args[1:], logger); exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 
@@ -212,6 +210,9 @@ func shutdownAgentTracing(logger *slog.Logger, shutdown telemetry.ShutdownFunc) 
 }
 
 func agentVersion() string {
+	if buildVersion != "" && buildVersion != "dev" {
+		return buildVersion
+	}
 	return versionFromBuildInfo(debug.ReadBuildInfo())
 }
 

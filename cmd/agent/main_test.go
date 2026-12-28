@@ -463,20 +463,23 @@ func TestVersionFromBuildInfo(t *testing.T) {
 	require.Empty(t, versionFromBuildInfo(&debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, true))
 	require.Empty(t, versionFromBuildInfo(nil, false))
 	require.Empty(t, versionFromBuildInfo(nil, true))
-	_ = agentVersion()
 }
 
-func TestRunMainExitsWithAgentCode(t *testing.T) {
-	logger := slog.New(slog.DiscardHandler)
-	var got int
-	runMain([]string{"unexpected"}, logger, func(code int) { got = code })
-	require.Equal(t, invalidArgumentExitCode, got)
-	runMain([]string{"--help"}, logger, func(int) { t.Fatal("exit must not be called") })
+func TestAgentVersion(t *testing.T) {
+	originalVersion := buildVersion
+	t.Cleanup(func() { buildVersion = originalVersion })
+	fallbackVersion := versionFromBuildInfo(debug.ReadBuildInfo())
 
-	originalArgs := os.Args
-	t.Cleanup(func() {
-		os.Args = originalArgs //nolint:reassign // restore arguments after testing main
-	})
-	os.Args = []string{"network-enforcer-agent", "--help"} //nolint:reassign // invoke main without a subprocess
-	main()
+	for _, tc := range []struct {
+		name, version, want string
+	}{
+		{name: "release build", version: "v1.2.3", want: "v1.2.3"},
+		{name: "development build", version: "dev", want: fallbackVersion},
+		{name: "unset version", want: fallbackVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buildVersion = tc.version
+			require.Equal(t, tc.want, agentVersion())
+		})
+	}
 }
