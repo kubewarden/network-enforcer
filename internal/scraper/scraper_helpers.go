@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	retry "github.com/avast/retry-go/v5"
@@ -86,9 +87,9 @@ func traceConnect[T any](
 			attribute.String("tls_mode", string(tlsMode)),
 		),
 	)
-	endSpan := func(err error) {
+	finish := func(err error) {
 		defer span.End()
-		if err != nil && ctx.Err() == nil {
+		if err != nil && !isScrapeWorkerCancellation(ctx, err) {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -96,11 +97,24 @@ func traceConnect[T any](
 
 	conn, stream, err := connect(ctx)
 	if err != nil {
-		endSpan(err)
+		finish(err)
 		return nil, nil, nil, err
 	}
+
+	var once sync.Once
 	// The limit ends only the span. The stream continues to wait for flows.
-	time.AfterFunc(connectSpanLimit, func() { endSpan(nil) })
+	timer := time.AfterFunc(connectSpanLimit, func() {
+		once.Do(func() {
+			span.SetAttributes(attribute.String("connect.first_result", "timeout"))
+			finish(nil)
+		})
+	})
+	endSpan := func(err error) {
+		once.Do(func() {
+			timer.Stop()
+			finish(err)
+		})
+	}
 	return conn, stream, endSpan, nil
 }
 

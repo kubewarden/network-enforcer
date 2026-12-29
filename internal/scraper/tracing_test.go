@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -244,9 +245,19 @@ func TestConnectSpanOnQuietStream(t *testing.T) {
 		// shutdownAfter is the time from the connection to the shutdown.
 		shutdownAfter time.Duration
 		wantDuration  time.Duration
+		wantTimeout   bool
 	}{
-		{name: "limit ends the span", shutdownAfter: time.Hour, wantDuration: connectSpanLimit},
-		{name: "shutdown is not an error", shutdownAfter: time.Second, wantDuration: time.Second},
+		{
+			name:          "limit ends the span",
+			shutdownAfter: time.Hour,
+			wantDuration:  connectSpanLimit,
+			wantTimeout:   true,
+		},
+		{
+			name:          "shutdown is not an error",
+			shutdownAfter: time.Second,
+			wantDuration:  time.Second,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,6 +288,8 @@ func TestConnectSpanOnQuietStream(t *testing.T) {
 			require.Len(t, spans, 1)
 			require.Equal(t, codes.Unset, spans[0].Status().Code)
 			require.Equal(t, tc.wantDuration, spans[0].EndTime().Sub(spans[0].StartTime()))
+			timeout := attribute.String("connect.first_result", "timeout")
+			require.Equal(t, tc.wantTimeout, slices.Contains(spans[0].Attributes(), timeout))
 		})
 	}
 }
