@@ -9,7 +9,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	istiosecurityv1 "istio.io/client-go/pkg/apis/security/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -22,6 +24,7 @@ import (
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/metrics"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	enforcertypes "github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 	"github.com/kubewarden/network-enforcer/internal/workload"
@@ -30,7 +33,10 @@ import (
 const (
 	eventNamePolicyViolationAcknowledged = "policy_violation_acknowledged"
 
-	maxStatusPatchAttempts = 3
+	statusSyncScope             = "internal/controller"
+	statusSyncAcknowledgedCount = attribute.Key("network_enforcer.status_sync.acknowledged_violation_count")
+	statusSyncCommitted         = attribute.Key("network_enforcer.status_sync.status_committed")
+	maxStatusPatchAttempts      = 3
 )
 
 // +kubebuilder:rbac:groups=networkenforcer.kubewarden.io,resources=workloadnetworkpolicies/status,verbs=get;patch;update
@@ -51,9 +57,10 @@ type WorkloadNetworkPolicyStatusSync struct {
 	violationBuffer *ringbuf.Buffer[violation.Observation]
 	// metrics counts unattributed violations and attribution disagreements;
 	// nil disables counting.
-	metrics     *attributionMetrics
-	provider    enforcertypes.Provider
-	instruments *metrics.Instruments
+	metrics        *attributionMetrics
+	provider       enforcertypes.Provider
+	instruments    *metrics.Instruments
+	tracerProvider trace.TracerProvider
 }
 
 type WorkloadNetworkPolicyStatusSyncConfig struct {
@@ -110,19 +117,25 @@ func (r *WorkloadNetworkPolicyStatusSync) Start(ctx context.Context) error {
 			r.logger.InfoContext(ctx, "Closing")
 			return nil
 		case <-time.After(interval):
-			if err := r.sync(ctx); err != nil {
-				r.logger.ErrorContext(ctx, "Failed to sync", "err", err)
-			}
+			_ = r.sync(ctx)
 		}
 	}
 }
 
-// sync runs one cycle: discover agents, scrape, correlate, patch.
+// sync runs one cycle: list policies, drain observations, correlate, patch.
 func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
+	ctx, span := telemetry.TracerFor(r.tracerProvider, statusSyncScope).Start(ctx, "status-sync", trace.WithNewRoot())
+	defer span.End()
+	fail := func(err error) error {
+		r.logger.ErrorContext(ctx, "Failed to sync", "err", err)
+		return recordStatusSyncError(span, err)
+	}
+
 	var wnpList securityv1alpha1.WorkloadNetworkPolicyList
 	if err := r.List(ctx, &wnpList); err != nil {
-		return fmt.Errorf("failed to list WorkloadNetworkPolicies: %w", err)
+		return fail(fmt.Errorf("failed to list WorkloadNetworkPolicies: %w", err))
 	}
+	span.SetAttributes(attribute.Int("network_enforcer.status_sync.listed_policy_count", len(wnpList.Items)))
 
 	// Build index of WNP by NamespacedName for quick lookup.
 	wnpByKey := make(map[types.NamespacedName]*securityv1alpha1.WorkloadNetworkPolicy, len(wnpList.Items))
@@ -132,9 +145,9 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	}
 
 	// Build ownership index: NetworkPolicy key -> owning WNP key.
-	ownedIndex, err := r.buildOwnershipIndex(ctx, wnpByKey)
-	if err != nil {
-		return fmt.Errorf("failed to build ownership index: %w", err)
+	ownedIndex, indexErr := r.buildOwnershipIndex(ctx, wnpByKey)
+	if indexErr != nil {
+		return fail(fmt.Errorf("failed to build ownership index: %w", indexErr))
 	}
 
 	// Group scraped observations by the owning WNP. Observations are already
@@ -143,8 +156,10 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	// The buffer is drained even when no WNP exists so those observations are
 	// counted as unattributed.
 	observations := r.violationBuffer.Drain()
+	span.SetAttributes(attribute.Int("network_enforcer.status_sync.drained_observation_count", len(observations)))
 	duplicates := duplicateTargets(wnpByKey)
 	violationsByWNP := r.correlateViolationsToWNPs(ctx, observations, ownedIndex, wnpByKey, duplicates)
+	span.SetAttributes(attribute.Int("network_enforcer.status_sync.correlated_policy_count", len(violationsByWNP)))
 
 	if len(wnpByKey) == 0 {
 		r.logger.DebugContext(ctx, "No WorkloadNetworkPolicies found, skipping status update")
@@ -154,9 +169,11 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	// Process every WNP: those with scraped violations get them merged;
 	// those without still get clearAllowedViolations + acknowledgeViolationsFromAnnotations.
 	for key, wnp := range wnpByKey {
-		if err = r.processWorkloadNetworkPolicy(ctx, wnp, violationsByWNP[key]); err != nil {
-			r.logger.ErrorContext(ctx, "Failed to process WorkloadNetworkPolicy",
-				"err", err, "policy", key)
+		if err := r.processWorkloadNetworkPolicy(ctx, wnp, violationsByWNP[key]); err != nil {
+			const message = "Failed to process WorkloadNetworkPolicy"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, message)
+			r.logger.ErrorContext(ctx, message, "err", err, "policy", key)
 		}
 	}
 
@@ -226,6 +243,10 @@ func (r *WorkloadNetworkPolicyStatusSync) correlateViolationsToWNPs(
 	for _, obs := range scraped {
 		wnpKey, reason := r.attributeViolation(ctx, obs, ownedIndex, wnpByKey, duplicates)
 		if reason != "" {
+			if reason == unattributedReasonLookupFailed {
+				trace.SpanFromContext(ctx).
+					SetStatus(codes.Error, "Failed to look up WorkloadNetworkPolicy for attribution")
+			}
 			r.metrics.recordUnattributed(obs, reason)
 			r.logger.DebugContext(ctx, "Could not attribute violation to a WorkloadNetworkPolicy",
 				"reason", reason,
@@ -495,24 +516,26 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	now := metav1.NewTime(time.Now())
 	key := wnp.NamespacedName()
 
+	policyCtx := ctx
 	var (
+		policySpan   trace.Span
 		observed     *securityv1alpha1.WorkloadNetworkPolicy
 		desired      *securityv1alpha1.WorkloadNetworkPolicy
 		acknowledged []securityv1alpha1.AcknowledgedViolationRecord
 	)
 
 	for attempt := 1; ; attempt++ {
-		current, found, err := r.readWorkloadNetworkPolicyFromAPI(ctx, key)
+		current, found, err := r.readWorkloadNetworkPolicyFromAPI(policyCtx, key)
 		if err != nil {
-			return err
+			return recordStatusSyncError(policySpan, err)
 		}
 		if !found {
-			r.logger.DebugContext(ctx,
+			r.logger.DebugContext(policyCtx,
 				"WorkloadNetworkPolicy no longer exists, dropping its observations", "policy", key)
 			return nil
 		}
 		if current.UID != wnp.UID {
-			r.logger.DebugContext(ctx,
+			r.logger.DebugContext(policyCtx,
 				"WorkloadNetworkPolicy was recreated, dropping observations attributed to the previous object",
 				"policy", key, "listedUID", wnp.UID, "currentUID", current.UID)
 			return nil
@@ -527,12 +550,25 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 
 		patchBase := client.MergeFromWithOptions(current.DeepCopy(),
 			client.MergeFromWithOptimisticLock{})
-		err = r.Status().Patch(ctx, candidate.DeepCopy(), patchBase)
+		if policySpan == nil {
+			//nolint:fatcontext // Only the first patch attempt creates a child context; retries reuse it.
+			policyCtx, policySpan = telemetry.TracerFor(r.tracerProvider, statusSyncScope).
+				Start(ctx, "status-sync.policy", trace.WithAttributes(
+					attribute.String("network_enforcer.status_sync.policy.namespace", key.Namespace),
+					attribute.String("network_enforcer.status_sync.policy.name", key.Name),
+					attribute.Int("network_enforcer.status_sync.incoming_violation_count", len(violations)),
+					statusSyncAcknowledgedCount.Int(0),
+					statusSyncCommitted.Bool(false),
+				))
+			defer policySpan.End()
+		}
+		err = r.Status().Patch(policyCtx, candidate.DeepCopy(), patchBase)
 		if err != nil {
 			if !apierrors.IsConflict(err) || attempt == maxStatusPatchAttempts {
-				return fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w", key, err)
+				return recordStatusSyncError(policySpan,
+					fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w", key, err))
 			}
-			r.logger.DebugContext(ctx,
+			r.logger.DebugContext(policyCtx,
 				"WorkloadNetworkPolicy status changed concurrently, retrying from a fresh read",
 				"policy", key, "attempt", attempt)
 			continue
@@ -543,20 +579,30 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		break
 	}
 
-	r.instruments.RecordViolations(ctx, r.provider, int64(len(violations)))
-	r.logger.DebugContext(ctx, "Updated WorkloadNetworkPolicy status",
+	policySpan.SetAttributes(statusSyncAcknowledgedCount.Int(len(acknowledged)), statusSyncCommitted.Bool(true))
+	r.instruments.RecordViolations(policyCtx, r.provider, int64(len(violations)))
+	r.logger.DebugContext(policyCtx, "Updated WorkloadNetworkPolicy status",
 		"policy", key,
 		"violations", len(violations),
 		"acknowledged", len(acknowledged),
 		"activeCount", desired.Status.ActiveViolationCount)
 
-	r.emitAcknowledgedViolations(ctx, acknowledged)
+	r.emitAcknowledgedViolations(policyCtx, acknowledged)
 
-	if err := r.Patch(ctx, desired.DeepCopy(), client.MergeFrom(observed)); err != nil {
-		return fmt.Errorf("failed to patch WorkloadNetworkPolicy annotations for %s: %w", key, err)
+	if err := r.Patch(policyCtx, desired.DeepCopy(), client.MergeFrom(observed)); err != nil {
+		return recordStatusSyncError(policySpan,
+			fmt.Errorf("failed to patch WorkloadNetworkPolicy annotations for %s: %w", key, err))
 	}
 
 	return nil
+}
+
+func recordStatusSyncError(span trace.Span, err error) error {
+	if span != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }
 
 func (r *WorkloadNetworkPolicyStatusSync) readWorkloadNetworkPolicyFromAPI(
