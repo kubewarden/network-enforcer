@@ -301,6 +301,7 @@ func setupProviderScraper(
 			FlowDumperBuffer:     flowDumperBuffer,
 			CertSource:           certSource,
 			TLSServerName:        conf.provider.tlsServerName,
+			TLSMode:              certsource.Mode(conf.provider.tlsMode),
 		})
 		if err = mgr.Add(ciliumScraper); err != nil {
 			return fmt.Errorf("unable to add cilium scraper to manager: %w", err)
@@ -325,6 +326,7 @@ func setupProviderScraper(
 			FlowDumperBuffer:     flowDumperBuffer,
 			CertSource:           certSource,
 			TLSServerName:        conf.provider.tlsServerName,
+			TLSMode:              certsource.Mode(conf.provider.tlsMode),
 		})
 		if err = mgr.Add(calicoScraper); err != nil {
 			return fmt.Errorf("unable to add calico scraper to manager: %w", err)
