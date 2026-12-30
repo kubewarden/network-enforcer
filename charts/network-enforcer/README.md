@@ -73,7 +73,8 @@ to export controller violation logs, metrics, Istio scrape traces (batch and
 client RPC spans), and violation status sync traces to a collector you deploy.
 Each status sync tick creates a root span, with child spans for attempted policy
 status writes. Polls and sync ticks can produce spans even when no events are
-drained. Use `OTEL_TRACES_SAMPLER` on the controller to control trace volume.
+drained. The controller also exports one `violation.deny` span for each violation
+log record. Use `OTEL_TRACES_SAMPLER` on the controller to control trace volume.
 
 ```sh
 helm repo add kubewarden https://charts.kubewarden.io

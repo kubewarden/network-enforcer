@@ -267,6 +267,8 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 			observation.Source.OwnerName = host
 		}
 	}
+	ctx, span := violation.StartDenySpan(ctx, s.TracerProvider, types.ProviderIstio, observation)
+	defer span.End()
 	s.Instruments.RecordDeny(ctx, types.ProviderIstio, observation.Action)
 	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
 	if s.ViolationBuffer != nil {

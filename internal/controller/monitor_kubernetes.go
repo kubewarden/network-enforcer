@@ -84,6 +84,8 @@ func (r *LearningReconciler) sendMonitorViolation(
 	dstPort int32,
 ) error {
 	obs := generateViolationObservation(policyName, workload, peer, protocol, direction, dstPort)
+	ctx, span := violation.StartDenySpan(ctx, nil, r.provider, obs)
+	defer span.End()
 	r.instruments.RecordDeny(ctx, r.provider, obs.Action)
 	violation.EmitOtelLog(ctx, r.violationOtelLogger, obs)
 	if r.violationBuffer.Record(obs) {

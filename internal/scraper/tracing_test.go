@@ -40,6 +40,7 @@ import (
 const (
 	testStreamMessages = 500
 	testTLSServerName  = "network-enforcer.hubble-relay.cilium.io"
+	spanNameDeny       = "violation.deny"
 )
 
 // recordSpans replaces the global tracer provider. A test that calls it must not call t.Parallel.
@@ -348,14 +349,59 @@ func TestCalicoAggregateSpanIsParentOfDeny(t *testing.T) {
 	s.handleFlow(t.Context(), &pb.FlowResult{})
 	s.handleFlow(t.Context(), calicoFlowResult(denyDstWorkloadKey()))
 
-	spans := recorder.Ended()
-	require.Len(t, spans, 4)
-	for _, span := range spans {
-		require.Equal(t, spanNameAggregate, span.Name())
+	spans := spansByName(recorder)
+	aggregates, denies := spans[spanNameAggregate], spans[spanNameDeny]
+	require.Len(t, aggregates, 4)
+	require.Len(t, denies, 2)
+	require.Equal(t, codes.Error, aggregates[2].Status().Code)
+	for i, aggregate := range []sdktrace.ReadOnlySpan{aggregates[0], aggregates[3]} {
+		// The deny is an error, but the aggregate that contains it is not.
+		require.Equal(t, codes.Unset, aggregate.Status().Code)
+		require.Equal(t, aggregate.SpanContext(), denies[i].Parent())
+		requireProtectDenySpan(t, denies[i], "calico", "Ingress")
 	}
-	require.Equal(t, codes.Error, spans[2].Status().Code)
 	require.Equal(t,
-		[]trace.SpanContext{spans[0].SpanContext(), spans[3].SpanContext()},
+		[]trace.SpanContext{denies[0].SpanContext(), denies[1].SpanContext()},
 		logger.spanContexts,
 	)
+}
+
+func TestCiliumDenySpan(t *testing.T) {
+	recorder := recordSpans(t)
+	server, serverOwner := newLearningObjects("server-0", "server", map[string]string{"app": "server"})
+	logger := &spanContextLogger{}
+	s := newTestCiliumScraper(CiliumScraperConfig{
+		Client:              newLearningTestClient(t, server, serverOwner),
+		ViolationBuffer:     ringbuf.New[violation.Observation](),
+		ViolationOtelLogger: logger,
+	})
+	flow := &flowpb.Flow{
+		Verdict:          flowpb.Verdict_DROPPED,
+		DropReasonDesc:   flowpb.DropReason_POLICY_DENIED,
+		TrafficDirection: flowpb.TrafficDirection_INGRESS,
+		L4:               &flowpb.Layer4{Protocol: &flowpb.Layer4_TCP{TCP: &flowpb.TCP{DestinationPort: 8080}}},
+		IP:               &flowpb.IP{Source: "203.0.113.7"},
+		Source:           worldEndpoint(),
+		Destination: &flowpb.Endpoint{
+			Namespace: "default",
+			Workloads: []*flowpb.Workload{{Name: "server", Kind: "StatefulSet"}},
+		},
+	}
+
+	s.handleFlow(t.Context(), flowResponse(flow))
+	s.handleFlow(t.Context(), flowResponse(&flowpb.Flow{IsReply: wrapperspb.Bool(true)}))
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.False(t, spans[0].Parent().IsValid())
+	requireProtectDenySpan(t, spans[0], "cilium", "Ingress")
+	require.Equal(t, []trace.SpanContext{spans[0].SpanContext()}, logger.spanContexts)
+}
+
+func requireProtectDenySpan(t *testing.T, span sdktrace.ReadOnlySpan, provider, direction string) {
+	t.Helper()
+	require.Equal(t, spanNameDeny, span.Name())
+	require.Equal(t, codes.Error, span.Status().Code)
+	require.Contains(t, span.Attributes(), attribute.String("provider", provider))
+	require.Contains(t, span.Attributes(), attribute.String("direction", direction))
 }

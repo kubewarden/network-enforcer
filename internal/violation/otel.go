@@ -4,7 +4,13 @@ import (
 	"context"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+
+	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
+	"github.com/kubewarden/network-enforcer/internal/types"
 )
 
 // eventNameViolationObserved is the OTel log event name for a raw, un-attributed
@@ -33,6 +39,13 @@ const (
 
 	otelAttrPolicyNamespace = "policy.ref.namespace"
 	otelAttrPolicyName      = "policy.ref.name"
+)
+
+const (
+	tracerScope       = "internal/violation"
+	spanNameDeny      = "violation.deny"
+	spanAttrProvider  = "provider"
+	spanAttrDirection = "direction"
 )
 
 // OtelAttributeKeys returns every attribute key of the stable schema above.
@@ -67,38 +80,65 @@ func EmitOtelLog(ctx context.Context, logger otellog.Logger, observation Observa
 	rec.SetSeverity(otellog.SeverityWarn)
 	rec.SetTimestamp(observation.Timestamp.Time)
 
-	// Empty string attributes are skipped so the OTel export never carries
-	// empty kind/identity placeholders (the istio producer does not know the
-	// owner kind of a workload).
-	addStringAttrs(&rec, otelAttrEnforcementProvider, string(observation.Provider))
-	addStringAttrs(&rec, otelAttrAction, string(observation.Action))
-
-	addStringAttrs(&rec, otelAttrSrcName, observation.Source.OwnerName)
-	addStringAttrs(&rec, otelAttrSrcNamespace, observation.Source.Namespace)
-	addStringAttrs(&rec, otelAttrSrcKind, string(observation.Source.OwnerKind))
-	addStringAttrs(&rec, otelAttrSrcIdentity, observation.Source.Identity)
-
-	addStringAttrs(&rec, otelAttrDstName, observation.Dest.OwnerName)
-	addStringAttrs(&rec, otelAttrDstNamespace, observation.Dest.Namespace)
-	addStringAttrs(&rec, otelAttrDstKind, string(observation.Dest.OwnerKind))
-	addStringAttrs(&rec, otelAttrDstIdentity, observation.Dest.Identity)
-
-	addStringAttrs(&rec, otelAttrTransport, string(observation.Protocol))
-
-	addStringAttrs(&rec, otelAttrPolicyNamespace, observation.DenyingPolicyNamespace)
-	addStringAttrs(&rec, otelAttrPolicyName, observation.DenyingPolicyName)
-
-	rec.AddAttributes(attribute.Int64(otelAttrDstPort, int64(observation.DstPort)))
+	rec.AddAttributes(otelAttributes(observation)...)
 
 	logger.Emit(ctx, rec)
 }
 
-// addStringAttrs adds a string attribute to the record when the value is
-// non-empty, so the OTel export never carries empty placeholders. The single
-// (key, value) prototype keeps every attribute explicit: pairs cannot be
-// accidentally dropped or misaligned.
-func addStringAttrs(rec *otellog.Record, key, value string) {
-	if value != "" {
-		rec.AddAttributes(attribute.String(key, value))
+// StartDenySpan starts the span for one violation observation. The caller must end the span.
+// Pass the returned context to EmitOtelLog, so that the log record and the span have the same IDs.
+// If tracerProvider is nil, StartDenySpan uses the global provider.
+func StartDenySpan(
+	ctx context.Context,
+	tracerProvider trace.TracerProvider,
+	provider types.Provider,
+	observation Observation,
+) (context.Context, trace.Span) {
+	ctx, span := telemetry.TracerFor(tracerProvider, tracerScope).Start(ctx, spanNameDeny,
+		trace.WithAttributes(otelAttributes(observation)...),
+		trace.WithAttributes(
+			// enforcement.provider is "kubernetes" for both Cilium and Calico.
+			attribute.String(spanAttrProvider, string(provider)),
+			attribute.String(spanAttrDirection, string(observation.Direction)),
+		),
+	)
+	if observation.Action == securityv1alpha1.WorkloadNetworkPolicyModeProtect {
+		span.SetStatus(codes.Error, "network policy denied the traffic")
 	}
+	return ctx, span
+}
+
+// otelAttributes returns the stable attribute schema for the observation.
+// The log record and the deny span both use it.
+func otelAttributes(observation Observation) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{attribute.Int64(otelAttrDstPort, int64(observation.DstPort))}
+
+	// Empty string attributes are skipped so the OTel export never carries
+	// empty kind/identity placeholders (the istio producer does not know the
+	// owner kind of a workload).
+	addString := func(key, value string) {
+		if value != "" {
+			attrs = append(attrs, attribute.String(key, value))
+		}
+	}
+
+	addString(otelAttrEnforcementProvider, string(observation.Provider))
+	addString(otelAttrAction, string(observation.Action))
+
+	addString(otelAttrSrcName, observation.Source.OwnerName)
+	addString(otelAttrSrcNamespace, observation.Source.Namespace)
+	addString(otelAttrSrcKind, string(observation.Source.OwnerKind))
+	addString(otelAttrSrcIdentity, observation.Source.Identity)
+
+	addString(otelAttrDstName, observation.Dest.OwnerName)
+	addString(otelAttrDstNamespace, observation.Dest.Namespace)
+	addString(otelAttrDstKind, string(observation.Dest.OwnerKind))
+	addString(otelAttrDstIdentity, observation.Dest.Identity)
+
+	addString(otelAttrTransport, string(observation.Protocol))
+
+	addString(otelAttrPolicyNamespace, observation.DenyingPolicyNamespace)
+	addString(otelAttrPolicyName, observation.DenyingPolicyName)
+
+	return attrs
 }

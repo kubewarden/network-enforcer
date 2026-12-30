@@ -7,12 +7,18 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/types"
 )
 
 type fakeOtelLogger struct {
@@ -114,4 +120,69 @@ func TestEmitOtelLogAllowMiss(t *testing.T) {
 	require.False(t, ok, "allow-miss must not fabricate a denying policy")
 	_, ok = attrs["policy.ref.namespace"]
 	require.False(t, ok, "allow-miss must not fabricate a denying policy")
+}
+
+type recordingLogProcessor struct {
+	records []sdklog.Record
+}
+
+func (*recordingLogProcessor) Enabled(context.Context, sdklog.EnabledParameters) bool { return true }
+func (*recordingLogProcessor) Shutdown(context.Context) error                         { return nil }
+func (*recordingLogProcessor) ForceFlush(context.Context) error                       { return nil }
+
+func (p *recordingLogProcessor) OnEmit(_ context.Context, record *sdklog.Record) error {
+	p.records = append(p.records, record.Clone())
+	return nil
+}
+
+func TestDenySpanMatchesLogRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		action     securityv1alpha1.WorkloadNetworkPolicyMode
+		direction  networkingv1.PolicyType
+		wantStatus codes.Code
+	}{
+		{securityv1alpha1.WorkloadNetworkPolicyModeProtect, networkingv1.PolicyTypeIngress, codes.Error},
+		{securityv1alpha1.WorkloadNetworkPolicyModeMonitor, networkingv1.PolicyTypeEgress, codes.Unset},
+	} {
+		t.Run(string(tc.action), func(t *testing.T) {
+			t.Parallel()
+			spans := tracetest.NewSpanRecorder()
+			logs := &recordingLogProcessor{}
+			logger := sdklog.NewLoggerProvider(sdklog.WithProcessor(logs)).Logger("test")
+			obs := testObservation()
+			obs.Action = tc.action
+			obs.Direction = tc.direction
+
+			ctx, span := StartDenySpan(
+				t.Context(),
+				sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)),
+				types.ProviderCilium,
+				obs,
+			)
+			EmitOtelLog(ctx, logger, obs)
+			span.End()
+
+			require.Len(t, spans.Ended(), 1)
+			require.Len(t, logs.records, 1)
+			denySpan, record := spans.Ended()[0], logs.records[0]
+			require.Equal(t, "violation.deny", denySpan.Name())
+			require.Equal(t, tc.wantStatus, denySpan.Status().Code)
+			require.True(t, record.TraceID().IsValid())
+			require.Equal(t, denySpan.SpanContext().TraceID(), record.TraceID())
+			require.Equal(t, denySpan.SpanContext().SpanID(), record.SpanID())
+
+			// The span has all the log attributes and only two more.
+			want := []attribute.KeyValue{
+				attribute.String("provider", "cilium"),
+				attribute.String("direction", string(tc.direction)),
+			}
+			record.WalkAttributes(func(kv attribute.KeyValue) bool {
+				require.Contains(t, OtelAttributeKeys(), string(kv.Key))
+				want = append(want, kv)
+				return true
+			})
+			require.ElementsMatch(t, want, denySpan.Attributes())
+		})
+	}
 }

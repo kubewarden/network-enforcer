@@ -315,10 +315,10 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 	monitor := typedPolicy(agentv1.PolicyMode_POLICY_MODE_MONITOR, nil, nil)
 	learn := &agentv1.Event{Kind: &agentv1.Event_Learn{Learn: &agentv1.LearnEvent{}}}
 	for _, tc := range []struct {
-		name     string
-		events   []*agentv1.Event
-		types    []string
-		logCount int
+		name         string
+		events       []*agentv1.Event
+		types        []string
+		denyStatuses []codes.Code
 	}{
 		{
 			name: "mixed events",
@@ -328,7 +328,8 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 				{Kind: &agentv1.Event_Learn{}}, {Kind: &agentv1.Event_Policy{}},
 				typedPolicy(agentv1.PolicyMode(99), nil, nil),
 			},
-			types: []string{"learn", "monitor", "protect"}, logCount: 3,
+			types:        []string{"learn", "monitor", "protect"},
+			denyStatuses: []codes.Code{codes.Error, codes.Unset, codes.Error},
 		},
 		{
 			name: "malformed only",
@@ -371,9 +372,15 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			}, span.Attributes())
 			require.True(t, span.SpanContext().Equal(dialSpan))
 			require.True(t, span.SpanContext().Equal(rpcSpan))
-			require.Len(t, logger.spanContexts, tc.logCount)
-			for _, logSpan := range logger.spanContexts {
-				require.True(t, span.SpanContext().Equal(logSpan))
+			denies := spansByName(recorder)[spanNameDeny]
+			require.Len(t, denies, len(tc.denyStatuses))
+			require.Len(t, logger.spanContexts, len(tc.denyStatuses))
+			for i, deny := range denies {
+				require.Equal(t, tc.denyStatuses[i], deny.Status().Code)
+				require.True(t, span.SpanContext().Equal(deny.Parent()))
+				require.True(t, deny.SpanContext().Equal(logger.spanContexts[i]))
+				require.Contains(t, deny.Attributes(), attribute.String("provider", "istio"))
+				require.Contains(t, deny.Attributes(), attribute.String("direction", "Ingress"))
 			}
 		})
 	}
@@ -445,10 +452,9 @@ func newScrapeTestTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRec
 
 func requireScrapeBatchSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
 	t.Helper()
-	spans := recorder.Ended()
+	spans := spansByName(recorder)["istio.agent.scrape"]
 	require.Len(t, spans, 1)
 	span := spans[0]
-	require.Equal(t, "istio.agent.scrape", span.Name())
 	require.Equal(t, trace.SpanKindInternal, span.SpanKind())
 	require.Equal(t, "github.com/kubewarden/network-enforcer/internal/scraper", span.InstrumentationScope().Name)
 	return span
