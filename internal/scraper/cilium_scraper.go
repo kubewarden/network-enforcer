@@ -9,6 +9,7 @@ import (
 	flowpb "github.com/cilium/cilium/api/v1/flow"
 	hubbleObserver "github.com/cilium/cilium/api/v1/observer"
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -25,13 +26,14 @@ import (
 type CiliumScraperConfig struct {
 	client.Client
 
-	Logger               *slog.Logger
-	Endpoint             string
-	EnqueueLearningEvent LearningEnqueueFunc
-	Instruments          *metrics.Instruments
-	ViolationOtelLogger  otellog.Logger
-	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
-	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
+	Logger                  *slog.Logger
+	Endpoint                string
+	EnqueueLearningEvent    LearningEnqueueFunc
+	Instruments             *metrics.Instruments
+	ViolationOtelLogger     otellog.Logger
+	ViolationTracerProvider trace.TracerProvider
+	ViolationBuffer         *ringbuf.Buffer[violation.Observation]
+	FlowDumperBuffer        *ringbuf.Buffer[json.RawMessage]
 	// A nil CertSource means the hop runs in plaintext.
 	CertSource    certsource.Source
 	TLSServerName string
@@ -158,7 +160,8 @@ func (s *CiliumScraper) handleFlow(ctx context.Context, flow *hubbleObserver.Get
 			s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
 		}
 	case processFlowOutcomeViolation:
-		denyCtx, denySpan := violation.StartDenySpan(ctx, nil, types.ProviderCilium, result.observation)
+		denyCtx, denySpan := violation.StartDenySpan(
+			ctx, s.ViolationTracerProvider, types.ProviderCilium, result.observation)
 		defer denySpan.End()
 		s.Logger.InfoContext(denyCtx, "Received violation", "violation", result.observation)
 		s.Instruments.RecordDeny(denyCtx, types.ProviderCilium, result.observation.Action)

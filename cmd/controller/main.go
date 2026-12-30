@@ -248,6 +248,7 @@ func setupProviderScraper(
 	flowDumperBuffer *ringbuf.Buffer[json.RawMessage],
 	eventLogger otellog.Logger,
 	clientProvider trace.TracerProvider,
+	violationProvider trace.TracerProvider,
 	instruments *metrics.Instruments,
 ) error {
 	providerName := types.Provider(conf.provider.name)
@@ -259,14 +260,15 @@ func setupProviderScraper(
 			return err
 		}
 		istioScraper := scraper.NewIstioScraper(scraper.IstioScraperConfig{
-			ViolationBuffer:      violationBuffer,
-			EnqueueLearningEvent: learningEnqueueFunc,
-			ViolationOtelLogger:  eventLogger,
-			Instruments:          instruments,
-			Logger:               logger.With("component", "istio-scraper"),
-			Enricher:             istio.NewEnricher(mgr.GetClient()),
-			FlowDumperBuffer:     flowDumperBuffer,
-			MetricsRegisterer:    ctrlmetrics.Registry,
+			ViolationBuffer:         violationBuffer,
+			EnqueueLearningEvent:    learningEnqueueFunc,
+			ViolationOtelLogger:     eventLogger,
+			ViolationTracerProvider: violationProvider,
+			Instruments:             instruments,
+			Logger:                  logger.With("component", "istio-scraper"),
+			Enricher:                istio.NewEnricher(mgr.GetClient()),
+			FlowDumperBuffer:        flowDumperBuffer,
+			MetricsRegisterer:       ctrlmetrics.Registry,
 		})
 		istioScraper.ConfigurePulling(scraper.IstioPullConfig{
 			Cache:  mgr.GetCache(),
@@ -291,17 +293,18 @@ func setupProviderScraper(
 			return err
 		}
 		ciliumScraper := scraper.NewCiliumScraper(scraper.CiliumScraperConfig{
-			Client:               mgr.GetClient(),
-			Logger:               logger.With("component", "cilium-scraper"),
-			Endpoint:             conf.provider.endpoint,
-			EnqueueLearningEvent: learningEnqueueFunc,
-			ViolationOtelLogger:  eventLogger,
-			Instruments:          instruments,
-			ViolationBuffer:      violationBuffer,
-			FlowDumperBuffer:     flowDumperBuffer,
-			CertSource:           certSource,
-			TLSServerName:        conf.provider.tlsServerName,
-			TLSMode:              certsource.Mode(conf.provider.tlsMode),
+			Client:                  mgr.GetClient(),
+			Logger:                  logger.With("component", "cilium-scraper"),
+			Endpoint:                conf.provider.endpoint,
+			EnqueueLearningEvent:    learningEnqueueFunc,
+			ViolationOtelLogger:     eventLogger,
+			ViolationTracerProvider: violationProvider,
+			Instruments:             instruments,
+			ViolationBuffer:         violationBuffer,
+			FlowDumperBuffer:        flowDumperBuffer,
+			CertSource:              certSource,
+			TLSServerName:           conf.provider.tlsServerName,
+			TLSMode:                 certsource.Mode(conf.provider.tlsMode),
 		})
 		if err = mgr.Add(ciliumScraper); err != nil {
 			return fmt.Errorf("unable to add cilium scraper to manager: %w", err)
@@ -316,17 +319,18 @@ func setupProviderScraper(
 			return err
 		}
 		calicoScraper := scraper.NewCalicoScraper(scraper.CalicoScraperConfig{
-			Client:               mgr.GetClient(),
-			Endpoint:             conf.provider.endpoint,
-			EnqueueLearningEvent: learningEnqueueFunc,
-			Logger:               logger.With("component", "calico-scraper"),
-			ViolationOtelLogger:  eventLogger,
-			Instruments:          instruments,
-			ViolationBuffer:      violationBuffer,
-			FlowDumperBuffer:     flowDumperBuffer,
-			CertSource:           certSource,
-			TLSServerName:        conf.provider.tlsServerName,
-			TLSMode:              certsource.Mode(conf.provider.tlsMode),
+			Client:                  mgr.GetClient(),
+			Endpoint:                conf.provider.endpoint,
+			EnqueueLearningEvent:    learningEnqueueFunc,
+			Logger:                  logger.With("component", "calico-scraper"),
+			ViolationOtelLogger:     eventLogger,
+			ViolationTracerProvider: violationProvider,
+			Instruments:             instruments,
+			ViolationBuffer:         violationBuffer,
+			FlowDumperBuffer:        flowDumperBuffer,
+			CertSource:              certSource,
+			TLSServerName:           conf.provider.tlsServerName,
+			TLSMode:                 certsource.Mode(conf.provider.tlsMode),
 		})
 		if err = mgr.Add(calicoScraper); err != nil {
 			return fmt.Errorf("unable to add calico scraper to manager: %w", err)
@@ -433,17 +437,18 @@ func setupTelemetry(
 	ctx context.Context,
 	logger *slog.Logger,
 	opts ...telemetry.Option,
-) (otellog.Logger, trace.TracerProvider, func(), error) {
-	eventLogger, clientProvider, shutdown, err := telemetry.Setup(ctx, "network-enforcer", controllerVersion(), opts...)
+) (otellog.Logger, trace.TracerProvider, trace.TracerProvider, func(), error) {
+	eventLogger, clientProvider, violationProvider, shutdown, err := telemetry.Setup(
+		ctx, "network-enforcer", controllerVersion(), opts...)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
 	if eventLogger != nil {
 		logger.InfoContext(ctx, "OTLP violation telemetry enabled",
 			"endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 			"protocol", os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"))
 	}
-	return eventLogger, clientProvider, func() {
+	return eventLogger, clientProvider, violationProvider, func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), telemetryShutdownTimeout)
 		defer cancel()
 		if sErr := shutdown(shutdownCtx); sErr != nil {
@@ -482,7 +487,7 @@ func run(logger *slog.Logger, conf *config) error {
 		return fmt.Errorf("unable to set up WorkloadNetworkPolicy target indexer: %w", err)
 	}
 
-	eventLogger, clientProvider, shutdownTelemetry, err := setupTelemetry(ctx, logger,
+	eventLogger, clientProvider, violationProvider, shutdownTelemetry, err := setupTelemetry(ctx, logger,
 		telemetry.WithPrometheusRegisterer(ctrlmetrics.Registry),
 		telemetry.WithMetricProducer(newClassicEnforcerProducer(ctrlmetrics.Registry)),
 	)
@@ -526,7 +531,7 @@ func run(logger *slog.Logger, conf *config) error {
 		mgr.GetClient(),
 		mgr.GetScheme(),
 		violationBuffer,
-		eventLogger,
+		eventLogger, violationProvider,
 		learningNamespaceSelector,
 		provider,
 		instruments,
@@ -543,7 +548,7 @@ func run(logger *slog.Logger, conf *config) error {
 		violationBuffer,
 		flowDumperBuffer,
 		eventLogger,
-		clientProvider,
+		clientProvider, violationProvider,
 		instruments,
 	); err != nil {
 		return err

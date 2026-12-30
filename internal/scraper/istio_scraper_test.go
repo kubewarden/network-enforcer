@@ -347,8 +347,10 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			t.Parallel()
 			logger := &fakeOtelEventLogger{}
 			provider, recorder := newScrapeTestTracerProvider()
+			violationProvider, denyRecorder := newScrapeTestTracerProvider()
 			scraper := NewIstioScraper(IstioScraperConfig{
 				Logger: slog.New(slog.DiscardHandler), ViolationOtelLogger: logger, TracerProvider: provider,
+				ViolationTracerProvider: violationProvider,
 			})
 			var dialSpan, rpcSpan trace.SpanContext
 			scraper.ConfigurePulling(IstioPullConfig{
@@ -372,10 +374,11 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			}, span.Attributes())
 			require.True(t, span.SpanContext().Equal(dialSpan))
 			require.True(t, span.SpanContext().Equal(rpcSpan))
-			denies := spansByName(recorder)[spanNameDeny]
+			denies := denyRecorder.Ended()
 			require.Len(t, denies, len(tc.denyStatuses))
 			require.Len(t, logger.spanContexts, len(tc.denyStatuses))
 			for i, deny := range denies {
+				require.Equal(t, spanNameDeny, deny.Name())
 				require.Equal(t, tc.denyStatuses[i], deny.Status().Code)
 				require.True(t, span.SpanContext().Equal(deny.Parent()))
 				require.True(t, deny.SpanContext().Equal(logger.spanContexts[i]))
@@ -452,9 +455,10 @@ func newScrapeTestTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRec
 
 func requireScrapeBatchSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
 	t.Helper()
-	spans := spansByName(recorder)["istio.agent.scrape"]
+	spans := recorder.Ended()
 	require.Len(t, spans, 1)
 	span := spans[0]
+	require.Equal(t, "istio.agent.scrape", span.Name())
 	require.Equal(t, trace.SpanKindInternal, span.SpanKind())
 	require.Equal(t, "github.com/kubewarden/network-enforcer/internal/scraper", span.InstrumentationScope().Name)
 	return span

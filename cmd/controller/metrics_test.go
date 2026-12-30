@@ -13,10 +13,13 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/protobuf/proto"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -76,7 +79,7 @@ func TestClassicEnforcerProducerExportsAlongsideNativeInstruments(t *testing.T) 
 	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "none")
 	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
 
-	_, _, shutdown, err := setupTelemetry(t.Context(), slog.Default(),
+	_, _, _, shutdown, err := setupTelemetry(t.Context(), slog.Default(),
 		telemetry.WithPrometheusRegisterer(registry),
 		telemetry.WithMetricProducer(newClassicEnforcerProducer(registry)),
 	)
@@ -125,7 +128,9 @@ type metricWiringManager struct {
 	runnable manager.Runnable
 }
 
-func (m *metricWiringManager) GetClient() client.Client { return m.client }
+func (m *metricWiringManager) GetClient() client.Client    { return m.client }
+func (m *metricWiringManager) GetAPIReader() client.Reader { return m.client }
+func (m *metricWiringManager) GetCache() cache.Cache       { return nil }
 func (m *metricWiringManager) Add(r manager.Runnable) error {
 	m.runnable = r
 	return nil
@@ -137,7 +142,7 @@ func TestMetricWiringUsesConfiguredProviderAndManagerClient(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, securityv1alpha1.AddToScheme(scheme))
 	mgr := &metricWiringManager{client: fake.NewClientBuilder().WithScheme(scheme).Build()}
-	_, clientProvider, shutdown, err := setupTelemetry(
+	_, clientProvider, violationProvider, shutdown, err := setupTelemetry(
 		t.Context(),
 		slog.Default(),
 		telemetry.WithPrometheusRegisterer(ctrlmetrics.Registry),
@@ -150,7 +155,8 @@ func TestMetricWiringUsesConfiguredProviderAndManagerClient(t *testing.T) {
 	conf.provider.name, conf.provider.tlsMode = string(types.ProviderCilium), string(certsource.ModeInsecure)
 	require.NoError(
 		t,
-		setupProviderScraper(t.Context(), slog.Default(), mgr, conf, nil, nil, nil, nil, clientProvider, i),
+		setupProviderScraper(
+			t.Context(), slog.Default(), mgr, conf, nil, nil, nil, nil, clientProvider, violationProvider, i),
 	)
 	require.Same(t, i, mgr.runnable.(*scraper.CiliumScraper).Instruments)
 
@@ -208,4 +214,33 @@ func TestClassicEnforcerGathererKeepsPartialFamiliesOnError(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, families, 1)
 	require.Equal(t, "network_enforcer_selector_overlaps_total", families[0].GetName())
+}
+
+func TestSetupProviderScraperUsesViolationProvider(t *testing.T) {
+	t.Parallel()
+	for provider, got := range map[types.Provider]func(manager.Runnable) trace.TracerProvider{
+		types.ProviderCilium: func(r manager.Runnable) trace.TracerProvider {
+			return r.(*scraper.CiliumScraper).ViolationTracerProvider
+		},
+		types.ProviderCalico: func(r manager.Runnable) trace.TracerProvider {
+			return r.(*scraper.CalicoScraper).ViolationTracerProvider
+		},
+		types.ProviderIstio: func(r manager.Runnable) trace.TracerProvider {
+			return r.(*scraper.IstioScraper).ViolationTracerProvider
+		},
+	} {
+		t.Run(string(provider), func(t *testing.T) {
+			t.Parallel()
+			mgr := &metricWiringManager{client: fake.NewClientBuilder().Build()}
+			conf := &config{}
+			conf.provider.name = string(provider)
+			conf.provider.tlsMode = string(certsource.ModeExistingSecret)
+			conf.provider.tlsCertSecret, conf.provider.tlsCAConfigMap = "default/tls", "default/ca"
+			clientProvider, violationProvider := sdktrace.NewTracerProvider(), sdktrace.NewTracerProvider()
+
+			require.NoError(t, setupProviderScraper(
+				t.Context(), slog.Default(), mgr, conf, nil, nil, nil, nil, clientProvider, violationProvider, nil))
+			require.Same(t, violationProvider, got(mgr.runnable))
+		})
+	}
 }

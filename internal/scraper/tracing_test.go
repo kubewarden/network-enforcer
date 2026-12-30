@@ -337,11 +337,13 @@ func TestCalicoAggregateSpanIsParentOfDeny(t *testing.T) {
 	server, serverOwner := newLearningObjects("http-server-def456-pod", "server", map[string]string{"app": "server"})
 	client, clientOwner := newLearningObjects("http-client-abc123-pod", "client", map[string]string{"app": "client"})
 	logger := &spanContextLogger{}
+	violationProvider, denyRecorder := newScrapeTestTracerProvider()
 	s := NewCalicoScraper(CalicoScraperConfig{
-		Client:              newLearningTestClient(t, server, serverOwner, client, clientOwner),
-		Logger:              slog.New(slog.DiscardHandler),
-		ViolationBuffer:     ringbuf.New[violation.Observation](),
-		ViolationOtelLogger: logger,
+		Client:                  newLearningTestClient(t, server, serverOwner, client, clientOwner),
+		Logger:                  slog.New(slog.DiscardHandler),
+		ViolationBuffer:         ringbuf.New[violation.Observation](),
+		ViolationOtelLogger:     logger,
+		ViolationTracerProvider: violationProvider,
 	})
 
 	s.handleFlow(t.Context(), calicoFlowResult(denyDstWorkloadKey()))
@@ -349,10 +351,12 @@ func TestCalicoAggregateSpanIsParentOfDeny(t *testing.T) {
 	s.handleFlow(t.Context(), &pb.FlowResult{})
 	s.handleFlow(t.Context(), calicoFlowResult(denyDstWorkloadKey()))
 
-	spans := spansByName(recorder)
-	aggregates, denies := spans[spanNameAggregate], spans[spanNameDeny]
+	aggregates, denies := recorder.Ended(), denyRecorder.Ended()
 	require.Len(t, aggregates, 4)
 	require.Len(t, denies, 2)
+	for _, aggregate := range aggregates {
+		require.Equal(t, spanNameAggregate, aggregate.Name())
+	}
 	require.Equal(t, codes.Error, aggregates[2].Status().Code)
 	for i, aggregate := range []sdktrace.ReadOnlySpan{aggregates[0], aggregates[3]} {
 		// The deny is an error, but the aggregate that contains it is not.
@@ -367,13 +371,15 @@ func TestCalicoAggregateSpanIsParentOfDeny(t *testing.T) {
 }
 
 func TestCiliumDenySpan(t *testing.T) {
-	recorder := recordSpans(t)
+	t.Parallel()
+	violationProvider, recorder := newScrapeTestTracerProvider()
 	server, serverOwner := newLearningObjects("server-0", "server", map[string]string{"app": "server"})
 	logger := &spanContextLogger{}
 	s := newTestCiliumScraper(CiliumScraperConfig{
-		Client:              newLearningTestClient(t, server, serverOwner),
-		ViolationBuffer:     ringbuf.New[violation.Observation](),
-		ViolationOtelLogger: logger,
+		Client:                  newLearningTestClient(t, server, serverOwner),
+		ViolationBuffer:         ringbuf.New[violation.Observation](),
+		ViolationOtelLogger:     logger,
+		ViolationTracerProvider: violationProvider,
 	})
 	flow := &flowpb.Flow{
 		Verdict:          flowpb.Verdict_DROPPED,

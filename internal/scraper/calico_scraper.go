@@ -31,13 +31,14 @@ const (
 type CalicoScraperConfig struct {
 	client.Client
 
-	Endpoint             string
-	EnqueueLearningEvent LearningEnqueueFunc
-	Logger               *slog.Logger
-	Instruments          *metrics.Instruments
-	ViolationOtelLogger  otellog.Logger
-	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
-	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
+	Endpoint                string
+	EnqueueLearningEvent    LearningEnqueueFunc
+	Logger                  *slog.Logger
+	Instruments             *metrics.Instruments
+	ViolationOtelLogger     otellog.Logger
+	ViolationTracerProvider trace.TracerProvider
+	ViolationBuffer         *ringbuf.Buffer[violation.Observation]
+	FlowDumperBuffer        *ringbuf.Buffer[json.RawMessage]
 	// CertSource supplies Goldmane mTLS material.
 	// Required; Goldmane rejects plaintext connections.
 	// Material is re-read on every dial so CA rotation is picked up on reconnect.
@@ -169,7 +170,8 @@ func (s *CalicoScraper) handleFlow(ctx context.Context, flowResult *pb.FlowResul
 			s.Logger.WarnContext(ctx, "Failed to enqueue learning event, channel is full")
 		}
 	case processFlowOutcomeViolation:
-		denyCtx, denySpan := violation.StartDenySpan(ctx, nil, types.ProviderCalico, result.observation)
+		denyCtx, denySpan := violation.StartDenySpan(
+			ctx, s.ViolationTracerProvider, types.ProviderCalico, result.observation)
 		defer denySpan.End()
 		s.Logger.InfoContext(denyCtx, "Received violation", "violation", result.observation)
 		s.Instruments.RecordDeny(denyCtx, types.ProviderCalico, result.observation.Action)

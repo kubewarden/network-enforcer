@@ -39,6 +39,7 @@ func newTestLearningReconciler(t *testing.T, objs []client.Object) *LearningReco
 		scheme,
 		ringbuf.New[violation.Observation](),
 		nil,
+		nil,
 		labels.Everything(),
 		netypes.ProviderCilium,
 		nil,

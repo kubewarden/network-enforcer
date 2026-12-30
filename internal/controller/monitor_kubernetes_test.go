@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
@@ -34,16 +33,13 @@ func (l *spanContextLogger) Emit(ctx context.Context, _ otellog.Record) {
 
 func (*spanContextLogger) Enabled(context.Context, otellog.EnabledParameters) bool { return true }
 
-// This test replaces the global tracer provider, so it must not call t.Parallel.
 func TestSendMonitorViolationEmitsDenySpan(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	t.Parallel()
 	recorder := tracetest.NewSpanRecorder()
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
-
 	logger := &spanContextLogger{}
 	r := newTestLearningReconciler(t, nil)
 	r.violationOtelLogger = logger
+	r.violationTracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	r.violationBuffer = ringbuf.NewWithSize[violation.Observation](1)
 	workload := &securityv1alpha1.WorkloadRef{Namespace: "default", OwnerName: "frontend"}
 	peer := &securityv1alpha1.WorkloadRef{Namespace: "default", OwnerName: "backend"}

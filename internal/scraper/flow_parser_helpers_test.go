@@ -215,7 +215,7 @@ func TestUnattributedFlowViolationReachesStatusSync(t *testing.T) {
 		Build()
 
 	instruments, reader := testutil.NewMetricInstruments(t, types.ProviderCilium)
-	enqueue := controller.NewLearningReconcilerWithMetrics(nil, scheme, nil, nil, nil, types.ProviderCilium, instruments).
+	enqueue := controller.NewLearningReconcilerWithMetrics(nil, scheme, nil, nil, nil, nil, types.ProviderCilium, instruments).
 		GetEnqueueFunc()
 	for enqueue(types.LearningEvent{}) {
 	}
