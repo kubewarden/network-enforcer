@@ -27,7 +27,7 @@ func TestCalicoHandleFlowRecordsAggregateMessagesAndDenies(t *testing.T) {
 	client := newLearningTestClient(t, pod, owner, srcPod, srcOwner)
 	instruments, reader := testutil.NewMetricInstruments(t, types.ProviderCalico)
 	buffer := ringbuf.NewWithSize[violation.Observation](1)
-	enqueue := controller.NewLearningReconcilerWithMetrics(nil, client.Scheme(), nil, nil, nil, types.ProviderCalico, instruments).
+	enqueue := controller.NewLearningReconcilerWithMetrics(nil, client.Scheme(), nil, nil, nil, nil, types.ProviderCalico, instruments).
 		GetEnqueueFunc()
 	for enqueue(types.LearningEvent{}) {
 	}
@@ -70,6 +70,7 @@ func TestIstioProcessEventRecordsFlowsDeniesAndRealChannelDrops(t *testing.T) {
 	reconciler := controller.NewLearningReconcilerWithMetrics(
 		nil,
 		runtime.NewScheme(),
+		nil,
 		nil,
 		nil,
 		nil,

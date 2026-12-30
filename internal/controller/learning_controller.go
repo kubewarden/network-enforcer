@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,12 +37,13 @@ const (
 type LearningReconciler struct {
 	client.Client
 
-	Scheme              *runtime.Scheme
-	eventChan           chan event.TypedGenericEvent[types.LearningEvent]
-	violationBuffer     *ringbuf.Buffer[violation.Observation]
-	violationOtelLogger otellog.Logger
-	provider            types.Provider
-	instruments         *metrics.Instruments
+	Scheme                  *runtime.Scheme
+	eventChan               chan event.TypedGenericEvent[types.LearningEvent]
+	violationBuffer         *ringbuf.Buffer[violation.Observation]
+	violationOtelLogger     otellog.Logger
+	violationTracerProvider trace.TracerProvider
+	provider                types.Provider
+	instruments             *metrics.Instruments
 	// learningNamespaceSelector selects the namespaces where proposals are written.
 	// A nil selector disables learning.
 	learningNamespaceSelector labels.Selector
@@ -58,6 +60,7 @@ func NewLearningReconcilerWithMetrics(
 	scheme *runtime.Scheme,
 	violationBuffer *ringbuf.Buffer[violation.Observation],
 	violationOtelLogger otellog.Logger,
+	violationTracerProvider trace.TracerProvider,
 	learningNamespaceSelector labels.Selector,
 	provider types.Provider,
 	instruments *metrics.Instruments,
@@ -71,6 +74,7 @@ func NewLearningReconcilerWithMetrics(
 		),
 		violationBuffer:           violationBuffer,
 		violationOtelLogger:       violationOtelLogger,
+		violationTracerProvider:   violationTracerProvider,
 		learningNamespaceSelector: learningNamespaceSelector,
 		provider:                  provider,
 		instruments:               instruments,

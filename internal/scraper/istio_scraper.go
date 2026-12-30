@@ -42,15 +42,16 @@ const (
 
 // IstioScraperConfig configures typed events pulled from discovered agents.
 type IstioScraperConfig struct {
-	ViolationBuffer      *ringbuf.Buffer[violation.Observation]
-	EnqueueLearningEvent LearningEnqueueFunc
-	Logger               *slog.Logger
-	Instruments          *metrics.Instruments
-	ViolationOtelLogger  otellog.Logger
-	Enricher             *istio.Enricher
-	FlowDumperBuffer     *ringbuf.Buffer[json.RawMessage]
-	MetricsRegisterer    prometheus.Registerer
-	TracerProvider       trace.TracerProvider
+	ViolationBuffer         *ringbuf.Buffer[violation.Observation]
+	EnqueueLearningEvent    LearningEnqueueFunc
+	Logger                  *slog.Logger
+	Instruments             *metrics.Instruments
+	ViolationOtelLogger     otellog.Logger
+	ViolationTracerProvider trace.TracerProvider
+	Enricher                *istio.Enricher
+	FlowDumperBuffer        *ringbuf.Buffer[json.RawMessage]
+	MetricsRegisterer       prometheus.Registerer
+	TracerProvider          trace.TracerProvider
 }
 
 // IstioScraper converts agent events into the existing learning and policy pipelines.
@@ -267,6 +268,8 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 			observation.Source.OwnerName = host
 		}
 	}
+	ctx, span := violation.StartDenySpan(ctx, s.ViolationTracerProvider, types.ProviderIstio, observation)
+	defer span.End()
 	s.Instruments.RecordDeny(ctx, types.ProviderIstio, observation.Action)
 	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
 	if s.ViolationBuffer != nil {

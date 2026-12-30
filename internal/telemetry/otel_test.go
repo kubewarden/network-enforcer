@@ -53,6 +53,10 @@ type otlpReceiver struct {
 	metrics   []*colmetricspb.ExportMetricsServiceRequest
 	blockLogs <-chan struct{}
 	logCalls  atomic.Int32
+	// blockScope is the scope whose trace exports wait for blockTraces.
+	blockScope    string
+	blockTraces   <-chan struct{}
+	blockedTraces atomic.Int32
 }
 
 type logsReceiver struct {
@@ -92,9 +96,18 @@ func (r logsReceiver) Export(
 }
 
 func (r traceReceiver) Export(
-	_ context.Context,
+	ctx context.Context,
 	req *coltracepb.ExportTraceServiceRequest,
 ) (*coltracepb.ExportTraceServiceResponse, error) {
+	if r.recv.blockTraces != nil &&
+		req.GetResourceSpans()[0].GetScopeSpans()[0].GetScope().GetName() == r.recv.blockScope {
+		r.recv.blockedTraces.Add(1)
+		select {
+		case <-r.recv.blockTraces:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	r.recv.mu.Lock()
 	r.recv.traces = append(r.recv.traces, req)
 	r.recv.mu.Unlock()
@@ -292,10 +305,11 @@ func TestSetupDisabled(t *testing.T) {
 	otel.SetTracerProvider(sentinelTP)
 	otel.SetMeterProvider(sentinelMP)
 
-	logger, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
+	logger, clientProvider, violationProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
 	require.NoError(t, err)
 	require.Nil(t, logger)
 	require.IsType(t, tracenoop.NewTracerProvider(), clientProvider)
+	require.IsType(t, tracenoop.NewTracerProvider(), violationProvider)
 	require.Same(t, sentinelTP, otel.GetTracerProvider())
 	require.Same(t, sentinelMP, otel.GetMeterProvider())
 	assertW3CPropagators(t)
@@ -435,17 +449,19 @@ func TestSetupRejectsInvalidConfiguration(t *testing.T) {
 
 			registry := prometheus.NewRegistry()
 			opt := WithPrometheusRegisterer(registry)
-			logger, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0", opt)
+			logger, clientProvider, violationProvider, shutdown, err := Setup(
+				t.Context(), "test-service", "v0.0.0", opt)
 			require.ErrorContains(t, err, tc.wantErr)
 			require.Nil(t, logger)
 			require.Nil(t, clientProvider)
+			require.Nil(t, violationProvider)
 			require.Nil(t, shutdown)
 			require.Same(t, sentinelTP, otel.GetTracerProvider())
 			require.Same(t, sentinelMP, otel.GetMeterProvider())
 			assertW3CPropagators(t)
 
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-			_, _, retryShutdown, err := Setup(t.Context(), "test-service", "v0.0.0", opt)
+			_, _, _, retryShutdown, err := Setup(t.Context(), "test-service", "v0.0.0", opt)
 			require.NoError(t, err, "a failed setup must unregister its Prometheus collector")
 			require.NoError(t, retryShutdown(t.Context()))
 		})
@@ -477,7 +493,7 @@ func TestSetupExportsAllSignals(t *testing.T) {
 	t.Setenv("K8S_POD_NAMESPACE", "enforcer-system")
 	t.Setenv("K8S_POD_NAME", "controller-abc")
 
-	logger, clientProvider, shutdown, err := Setup(
+	logger, clientProvider, violationProvider, shutdown, err := Setup(
 		t.Context(),
 		"network-enforcer",
 		"v1.2.3",
@@ -496,6 +512,8 @@ func TestSetupExportsAllSignals(t *testing.T) {
 
 	_, span := Tracer("internal/test").Start(t.Context(), "test-span")
 	span.End()
+	_, denySpan := violationProvider.Tracer("violation").Start(t.Context(), "deny-span")
+	denySpan.End()
 
 	counter, err := Meter("internal/test").Int64Counter("test_counter")
 	require.NoError(t, err)
@@ -517,16 +535,19 @@ func TestSetupExportsAllSignals(t *testing.T) {
 		"policy_violation_acknowledged",
 		resourceLogs.GetScopeLogs()[0].GetLogRecords()[0].GetBody().GetStringValue())
 
-	resourceSpans := traces[0].GetResourceSpans()[0]
-	assertSharedResource(t, protoAttrs(resourceSpans.GetResource().GetAttributes()))
 	spanNames := map[string]bool{}
 	scopeNames := map[string]bool{}
-	for _, scopeSpan := range resourceSpans.GetScopeSpans() {
-		scopeNames[scopeSpan.GetScope().GetName()] = true
-		for _, exportedSpan := range scopeSpan.GetSpans() {
-			spanNames[exportedSpan.GetName()] = true
+	for _, request := range traces {
+		resourceSpans := request.GetResourceSpans()[0]
+		assertSharedResource(t, protoAttrs(resourceSpans.GetResource().GetAttributes()))
+		for _, scopeSpan := range resourceSpans.GetScopeSpans() {
+			scopeNames[scopeSpan.GetScope().GetName()] = true
+			for _, exportedSpan := range scopeSpan.GetSpans() {
+				spanNames[exportedSpan.GetName()] = true
+			}
 		}
 	}
+	require.True(t, spanNames["deny-span"])
 	require.True(t, spanNames["test-span"])
 	require.True(t, scopeNames[moduleRoot+"/internal/test"])
 
@@ -577,7 +598,7 @@ func TestSetupExportsAllSignalsOverHTTP(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
 	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
 
-	logger, _, shutdown, err := Setup(t.Context(), "network-enforcer", "v1.2.3")
+	logger, _, _, shutdown, err := Setup(t.Context(), "network-enforcer", "v1.2.3")
 	require.NoError(t, err)
 	record := otellog.Record{}
 	record.SetBody(attribute.StringValue("policy_violation_acknowledged"))
@@ -604,7 +625,7 @@ func TestSetupSampling(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://"+addr)
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_off")
 
-	_, clientProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
+	_, clientProvider, _, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
 	require.NoError(t, err)
 
 	_, globalSpan := Tracer("internal/test").Start(t.Context(), "global-root")
@@ -665,6 +686,45 @@ func TestSetupSampling(t *testing.T) {
 	require.Equal(t, map[string]bool{"client-child": true}, exported)
 }
 
+func TestFullViolationQueueKeepsOtherSpans(t *testing.T) {
+	clearOTelEnv(t)
+	resetOTelGlobals(t)
+	release := make(chan struct{})
+	recv := &otlpReceiver{blockScope: "violation", blockTraces: release}
+	addr := startOTLPReceiver(t, recv)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://"+addr)
+	t.Setenv("OTEL_BSP_MAX_QUEUE_SIZE", "1")
+	t.Setenv("OTEL_BSP_SCHEDULE_DELAY", "10")
+
+	_, _, violationProvider, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
+	require.NoError(t, err)
+	deny := func() {
+		_, span := violationProvider.Tracer("violation").Start(t.Context(), "violation.deny")
+		span.End()
+	}
+
+	deny()
+	require.Eventually(t, func() bool { return recv.blockedTraces.Load() == 1 }, 3*time.Second, time.Millisecond)
+	// The collector does not answer, so these spans fill the violation queue.
+	for range 10 {
+		deny()
+	}
+	_, span := Tracer("internal/scraper").Start(t.Context(), "scraper.connect")
+	span.End()
+
+	require.Eventually(t, func() bool {
+		_, traces, _ := recv.snapshot()
+		return len(traces) == 1
+	}, 3*time.Second, time.Millisecond, "a full violation queue must not drop or delay other spans")
+
+	unblock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, shutdown(ctx))
+}
+
 func TestShutdownBoundedAndIdempotentOnFailure(t *testing.T) {
 	clearOTelEnv(t)
 	resetOTelGlobals(t)
@@ -674,7 +734,7 @@ func TestShutdownBoundedAndIdempotentOnFailure(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://"+addr)
 
-	logger, _, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
+	logger, _, _, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0")
 	require.NoError(t, err)
 
 	var rec otellog.Record
@@ -714,7 +774,7 @@ func TestShutdownHonorsConcurrentCallersWithBlockedProducer(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
-	_, _, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0", WithMetricProducer(blockingMetricProducer{
+	_, _, _, shutdown, err := Setup(t.Context(), "test-service", "v0.0.0", WithMetricProducer(blockingMetricProducer{
 		started: started,
 		release: release,
 	}))

@@ -54,12 +54,14 @@ func WithMetricProducer(producer sdkmetric.Producer) Option {
 	}
 }
 
+// Setup configures the telemetry of the controller.
+// It returns the violation logger, the client provider, the violation provider and the shutdown function.
 func Setup(
 	ctx context.Context,
 	serviceName,
 	serviceVersion string,
 	opts ...Option,
-) (otellog.Logger, trace.TracerProvider, ShutdownFunc, error) {
+) (otellog.Logger, trace.TracerProvider, trace.TracerProvider, ShutdownFunc, error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
@@ -69,18 +71,19 @@ func Setup(
 	for _, opt := range opts {
 		opt(&config)
 	}
+	noop := tracenoop.NewTracerProvider()
 	endpoint := os.Getenv(envOTLPEndpoint)
 	if endpoint == "" && config.prometheusRegisterer == nil {
-		return nil, tracenoop.NewTracerProvider(), func(context.Context) error { return nil }, nil
+		return nil, noop, noop, func(context.Context) error { return nil }, nil
 	}
 	var protocol otlp.Protocol
 	if endpoint != "" {
 		if err := otlp.ValidateEndpoint(endpoint); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		var err error
 		if protocol, err = otlp.Parse(os.Getenv(envOTLPProtocol)); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 
@@ -93,13 +96,13 @@ func Setup(
 		var err error
 		promExporter, unregister, err = newPrometheusReader(config.prometheusRegisterer)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		meterOpts = append(meterOpts, sdkmetric.WithReader(promExporter))
 	}
 
 	var logger otellog.Logger
-	var clientProvider trace.TracerProvider = tracenoop.NewTracerProvider()
+	var clientProvider, violationProvider trace.TracerProvider = noop, noop
 	if endpoint != "" {
 		signals, err := setupOTLP(ctx, protocol, res, config.metricProducers)
 		if err != nil {
@@ -107,20 +110,21 @@ func Setup(
 				unregister()
 				err = rollback(err, promExporter.Shutdown)
 			}
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		logger, clientProvider = signals.logger, signals.clientProvider
+		logger = signals.logger
+		clientProvider, violationProvider = signals.clientProvider, signals.violationProvider
 		meterOpts = append(meterOpts, sdkmetric.WithReader(signals.metricReader))
 		shutdowns = append(shutdowns, signals.logProvider.Shutdown, func(ctx context.Context) error {
 			return errors.Join(signals.tracerProvider.Shutdown(ctx), signals.clientProvider.Shutdown(ctx))
-		})
+		}, signals.violationProvider.Shutdown)
 		otel.SetTracerProvider(signals.tracerProvider)
 	}
 	meterProvider := sdkmetric.NewMeterProvider(meterOpts...)
 	otel.SetMeterProvider(meterProvider)
 	shutdowns = append(shutdowns, meterProvider.Shutdown)
 
-	return logger, clientProvider, newShutdown(unregister, shutdowns...), nil
+	return logger, clientProvider, violationProvider, newShutdown(unregister, shutdowns...), nil
 }
 
 func SetupAgentTracing(
@@ -151,11 +155,12 @@ func SetupAgentTracing(
 }
 
 type otlpSignals struct {
-	logger         otellog.Logger
-	logProvider    *sdklog.LoggerProvider
-	tracerProvider *sdktrace.TracerProvider
-	clientProvider *sdktrace.TracerProvider
-	metricReader   *sdkmetric.PeriodicReader
+	logger            otellog.Logger
+	logProvider       *sdklog.LoggerProvider
+	tracerProvider    *sdktrace.TracerProvider
+	clientProvider    *sdktrace.TracerProvider
+	violationProvider *sdktrace.TracerProvider
+	metricReader      *sdkmetric.PeriodicReader
 }
 
 func setupOTLP(
@@ -176,6 +181,13 @@ func setupOTLP(
 	if err != nil {
 		return nil, rollback(err, traceExporter.Shutdown, metricExporter.Shutdown)
 	}
+	violationExporter, err := newTraceExporter(ctx, protocol)
+	if err != nil {
+		return nil, rollback(
+			fmt.Errorf("creating OTLP violation trace exporter: %w", err),
+			traceExporter.Shutdown, metricExporter.Shutdown, logProvider.Shutdown,
+		)
+	}
 	spanProcessor := sdktrace.NewBatchSpanProcessor(traceExporter)
 	tracerProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithSpanProcessor(spanProcessor),
@@ -186,16 +198,21 @@ func setupOTLP(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
 	)
+	violationProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(sdktrace.NewBatchSpanProcessor(violationExporter)),
+		sdktrace.WithResource(res),
+	)
 	readerOpts := make([]sdkmetric.PeriodicReaderOption, 0, len(producers))
 	for _, producer := range producers {
 		readerOpts = append(readerOpts, sdkmetric.WithProducer(producer))
 	}
 	return &otlpSignals{
-		logger:         logger,
-		logProvider:    logProvider,
-		tracerProvider: tracerProvider,
-		clientProvider: clientProvider,
-		metricReader:   sdkmetric.NewPeriodicReader(metricExporter, readerOpts...),
+		logger:            logger,
+		logProvider:       logProvider,
+		tracerProvider:    tracerProvider,
+		clientProvider:    clientProvider,
+		violationProvider: violationProvider,
+		metricReader:      sdkmetric.NewPeriodicReader(metricExporter, readerOpts...),
 	}, nil
 }
 

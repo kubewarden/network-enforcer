@@ -41,7 +41,7 @@ func TestSetupPrometheusOnly(t *testing.T) {
 	registry.MustRegister(classic)
 	classic.Inc()
 	optionCalls := 0
-	logger, clientProvider, shutdown, err := Setup(t.Context(), "network-enforcer", "test",
+	logger, clientProvider, _, shutdown, err := Setup(t.Context(), "network-enforcer", "test",
 		func(*setupConfig) { optionCalls++ }, WithPrometheusRegisterer(registry),
 		WithPrometheusRegisterer(nil), WithMetricProducer(stubMetricProducer{}))
 	require.NoError(t, err)
@@ -86,7 +86,7 @@ func TestSetupPrometheusOnly(t *testing.T) {
 	require.Len(t, families, 1)
 	require.Equal(t, "network_enforcer_classic_total", families[0].GetName())
 
-	_, _, restartShutdown, err := Setup(t.Context(), "network-enforcer", "test", WithPrometheusRegisterer(registry))
+	_, _, _, restartShutdown, err := Setup(t.Context(), "network-enforcer", "test", WithPrometheusRegisterer(registry))
 	require.NoError(t, err)
 	_, err = metrics.New(Meter("internal/metrics"), types.ProviderCilium, nil)
 	require.NoError(t, err)
@@ -131,7 +131,7 @@ func TestSetupPrometheusRegistrationFailureKeepsPreviousExporter(t *testing.T) {
 	resetOTelGlobals(t)
 	registry := prometheus.NewRegistry()
 	opt := WithPrometheusRegisterer(registry)
-	_, _, shutdown, err := Setup(t.Context(), "network-enforcer", "test", opt)
+	_, _, _, shutdown, err := Setup(t.Context(), "network-enforcer", "test", opt)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, shutdown(t.Context())) }()
 	previous := otel.GetMeterProvider()
@@ -139,7 +139,7 @@ func TestSetupPrometheusRegistrationFailureKeepsPreviousExporter(t *testing.T) {
 	require.NoError(t, err)
 	i.RecordFlow(t.Context(), types.ProviderCilium)
 
-	logger, tracer, failedShutdown, err := Setup(t.Context(), "network-enforcer", "test", opt)
+	logger, tracer, _, failedShutdown, err := Setup(t.Context(), "network-enforcer", "test", opt)
 	require.ErrorContains(t, err, "creating Prometheus exporter")
 	require.ErrorAs(t, err, new(prometheus.AlreadyRegisteredError))
 	require.Nil(t, logger)

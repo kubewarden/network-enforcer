@@ -315,10 +315,10 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 	monitor := typedPolicy(agentv1.PolicyMode_POLICY_MODE_MONITOR, nil, nil)
 	learn := &agentv1.Event{Kind: &agentv1.Event_Learn{Learn: &agentv1.LearnEvent{}}}
 	for _, tc := range []struct {
-		name     string
-		events   []*agentv1.Event
-		types    []string
-		logCount int
+		name         string
+		events       []*agentv1.Event
+		types        []string
+		denyStatuses []codes.Code
 	}{
 		{
 			name: "mixed events",
@@ -328,7 +328,8 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 				{Kind: &agentv1.Event_Learn{}}, {Kind: &agentv1.Event_Policy{}},
 				typedPolicy(agentv1.PolicyMode(99), nil, nil),
 			},
-			types: []string{"learn", "monitor", "protect"}, logCount: 3,
+			types:        []string{"learn", "monitor", "protect"},
+			denyStatuses: []codes.Code{codes.Error, codes.Unset, codes.Error},
 		},
 		{
 			name: "malformed only",
@@ -346,8 +347,10 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			t.Parallel()
 			logger := &fakeOtelEventLogger{}
 			provider, recorder := newScrapeTestTracerProvider()
+			violationProvider, denyRecorder := newScrapeTestTracerProvider()
 			scraper := NewIstioScraper(IstioScraperConfig{
 				Logger: slog.New(slog.DiscardHandler), ViolationOtelLogger: logger, TracerProvider: provider,
+				ViolationTracerProvider: violationProvider,
 			})
 			var dialSpan, rpcSpan trace.SpanContext
 			scraper.ConfigurePulling(IstioPullConfig{
@@ -371,9 +374,16 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			}, span.Attributes())
 			require.True(t, span.SpanContext().Equal(dialSpan))
 			require.True(t, span.SpanContext().Equal(rpcSpan))
-			require.Len(t, logger.spanContexts, tc.logCount)
-			for _, logSpan := range logger.spanContexts {
-				require.True(t, span.SpanContext().Equal(logSpan))
+			denies := denyRecorder.Ended()
+			require.Len(t, denies, len(tc.denyStatuses))
+			require.Len(t, logger.spanContexts, len(tc.denyStatuses))
+			for i, deny := range denies {
+				require.Equal(t, spanNameDeny, deny.Name())
+				require.Equal(t, tc.denyStatuses[i], deny.Status().Code)
+				require.True(t, span.SpanContext().Equal(deny.Parent()))
+				require.True(t, deny.SpanContext().Equal(logger.spanContexts[i]))
+				require.Contains(t, deny.Attributes(), attribute.String("provider", "istio"))
+				require.Contains(t, deny.Attributes(), attribute.String("direction", "Ingress"))
 			}
 		})
 	}

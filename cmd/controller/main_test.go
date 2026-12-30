@@ -267,10 +267,11 @@ func TestSetupTelemetryReportsInvalidEndpoint(t *testing.T) {
 	propagator := otel.GetTextMapPropagator()
 	t.Cleanup(func() { otel.SetTextMapPropagator(propagator) })
 
-	logger, clientProvider, shutdown, err := setupTelemetry(t.Context(), slog.Default())
+	logger, clientProvider, violationProvider, shutdown, err := setupTelemetry(t.Context(), slog.Default())
 	require.ErrorContains(t, err, "failed to initialize telemetry: invalid OTLP endpoint")
 	require.Nil(t, logger)
 	require.Nil(t, clientProvider)
+	require.Nil(t, violationProvider)
 	require.Nil(t, shutdown)
 }
 
@@ -303,11 +304,13 @@ func TestSetupTelemetryFlushesAfterCancellation(t *testing.T) {
 	var output bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	logger, clientProvider, shutdown, err := setupTelemetry(ctx, slog.New(slog.NewTextHandler(&output, nil)))
+	logger, clientProvider, violationProvider, shutdown, err := setupTelemetry(
+		ctx, slog.New(slog.NewTextHandler(&output, nil)))
 	require.NoError(t, err)
 	t.Cleanup(shutdown)
 	require.NotNil(t, logger)
 	require.NotNil(t, clientProvider)
+	require.NotNil(t, violationProvider)
 	require.Contains(t, output.String(), "OTLP violation telemetry enabled")
 
 	var record otellog.Record
