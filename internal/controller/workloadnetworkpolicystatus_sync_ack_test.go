@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,22 +27,27 @@ import (
 type fakeEventLogger struct {
 	embedded.Logger
 
-	mu       sync.Mutex
-	count    int
-	captured *otellog.Record
+	mu            sync.Mutex
+	count         int
+	captured      *otellog.Record
+	spanContext   trace.SpanContext
+	spanRecording bool
 }
 
 func (f *fakeEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
 	return true
 }
 
-func (f *fakeEventLogger) Emit(_ context.Context, record otellog.Record) {
+func (f *fakeEventLogger) Emit(ctx context.Context, record otellog.Record) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.count++
 	if f.captured == nil {
 		clone := record.Clone()
 		f.captured = &clone
+		span := trace.SpanFromContext(ctx)
+		f.spanContext = span.SpanContext()
+		f.spanRecording = span.IsRecording()
 	}
 }
 

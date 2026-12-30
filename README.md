@@ -69,10 +69,11 @@ in the cluster. The
 shows how to install them.
 
 The chart does not deploy an OpenTelemetry collector. Set `global.otel.endpoint`
-to export controller violation logs, metrics, and Istio scrape traces (batch
-and client RPC spans) to a collector you deploy. Polls can produce spans even
-when no events are drained. Use `OTEL_TRACES_SAMPLER` on the controller to
-control trace volume.
+to export controller violation logs, metrics, Istio scrape traces (batch and
+client RPC spans), and violation status sync traces to a collector you deploy.
+Each status sync tick creates a root span, with child spans for attempted policy
+status writes. Polls and sync ticks can produce spans even when no events are
+drained. Use `OTEL_TRACES_SAMPLER` on the controller to control trace volume.
 
 ```sh
 helm repo add kubewarden https://charts.kubewarden.io
