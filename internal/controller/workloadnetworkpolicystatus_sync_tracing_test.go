@@ -176,41 +176,74 @@ func TestStatusSyncPolicySpanFailuresAndRetries(t *testing.T) {
 	}
 }
 
-func TestStatusSyncContinuesAfterPolicyFailure(t *testing.T) {
+func TestStatusSyncPolicyCancellation(t *testing.T) {
 	t.Parallel()
 
-	first := newTestWNP("first", "ns1")
-	second := newTestWNP("second", "ns1")
-	first.Generation, second.Generation = 1, 1
-	var attempted []client.ObjectKey
-	patchErr := errors.New("simulated first policy patch failure")
-	fakeClient := statusSyncTraceClient(first, second).WithInterceptorFuncs(interceptor.Funcs{
-		SubResourcePatch: func(
-			ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch,
-			opts ...client.SubResourcePatchOption,
-		) error {
-			attempted = append(attempted, client.ObjectKeyFromObject(obj))
-			if len(attempted) == 1 {
-				return patchErr
+	for _, tc := range []struct {
+		name     string
+		shutdown bool
+	}{
+		{name: "active tick continues after policy failure"},
+		{name: "shutdown stops after first policy", shutdown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := newTestWNP("first", "ns1")
+			second := newTestWNP("second", "ns1")
+			first.Generation, second.Generation = 1, 1
+			var attempted []client.ObjectKey
+			fakeClient := statusSyncTraceClient(first, second).WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(
+					ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch,
+					opts ...client.SubResourcePatchOption,
+				) error {
+					attempted = append(attempted, client.ObjectKeyFromObject(obj))
+					if len(attempted) == 1 {
+						if tc.shutdown {
+							cancel()
+						}
+						return context.Canceled
+					}
+					return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			sync := newTestWorkloadNetworkStatusSync(fakeClient)
+			recorder := recordStatusSyncSpans(t, sync)
+			var logs bytes.Buffer
+			sync.logger = statusSyncTraceLogger(&logs)
+
+			require.NoError(t, sync.sync(ctx))
+
+			root, children := statusSyncSpans(t, recorder)
+			requireStatusSyncCounts(t, root, 2, 0, 0)
+			if tc.shutdown {
+				require.Len(t, attempted, 1)
+				require.Len(t, children, 1)
+				failed := attempted[0]
+				requirePolicySpan(t, children[failed], failed.Namespace, failed.Name, 0, 0, false)
+				requireStatusSyncSpanOutcome(t, children[failed], "")
+				requireStatusSyncSpanOutcome(t, root, "")
+				records := statusSyncLogRecords(t, &logs)
+				require.Len(t, records, 1)
+				require.Equal(t, "INFO", records[0]["level"])
+				require.Equal(t, "Stopped status sync during shutdown", records[0]["msg"])
+				requireStatusSyncLogContext(t, root, records[0])
+				return
 			}
-			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
-		},
-	}).Build()
-	sync := newTestWorkloadNetworkStatusSync(fakeClient)
-	recorder := recordStatusSyncSpans(t, sync)
 
-	require.NoError(t, sync.sync(t.Context()))
-	require.ElementsMatch(t, []client.ObjectKey{first.NamespacedName(), second.NamespacedName()}, attempted)
-
-	root, children := statusSyncSpans(t, recorder)
-	require.Len(t, children, 2)
-	requireStatusSyncCounts(t, root, 2, 0, 0)
-	requireStatusSyncSpanOutcome(t, root, patchErr.Error())
-	failed, succeeded := attempted[0], attempted[1]
-	requirePolicySpan(t, children[failed], failed.Namespace, failed.Name, 0, 0, false)
-	requireStatusSyncSpanOutcome(t, children[failed], patchErr.Error())
-	requirePolicySpan(t, children[succeeded], succeeded.Namespace, succeeded.Name, 0, 0, true)
-	requireStatusSyncSpanOutcome(t, children[succeeded], "")
+			require.ElementsMatch(t, []client.ObjectKey{first.NamespacedName(), second.NamespacedName()}, attempted)
+			require.Len(t, children, 2)
+			requireStatusSyncSpanOutcome(t, root, context.Canceled.Error())
+			failed, succeeded := attempted[0], attempted[1]
+			requirePolicySpan(t, children[failed], failed.Namespace, failed.Name, 0, 0, false)
+			requireStatusSyncSpanOutcome(t, children[failed], context.Canceled.Error())
+			requirePolicySpan(t, children[succeeded], succeeded.Namespace, succeeded.Name, 0, 0, true)
+			requireStatusSyncSpanOutcome(t, children[succeeded], "")
+		})
+	}
 }
 
 func TestStatusSyncListFailures(t *testing.T) {
@@ -274,6 +307,34 @@ func TestStatusSyncListFailures(t *testing.T) {
 			require.Contains(t, records[0]["err"], err.Error())
 		})
 	}
+}
+
+func TestStatusSyncListCancellationDuringShutdown(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fakeClient := statusSyncTraceClient().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			cancel()
+			return context.Canceled
+		},
+	}).Build()
+	sync := newTestWorkloadNetworkStatusSync(fakeClient)
+	recorder := recordStatusSyncSpans(t, sync)
+	var logs bytes.Buffer
+	sync.logger = statusSyncTraceLogger(&logs)
+
+	require.ErrorIs(t, sync.sync(ctx), context.Canceled)
+
+	root, children := statusSyncSpans(t, recorder)
+	require.Empty(t, children)
+	requireStatusSyncSpanOutcome(t, root, "")
+	records := statusSyncLogRecords(t, &logs)
+	require.Len(t, records, 1)
+	require.Equal(t, "INFO", records[0]["level"])
+	require.Equal(t, "Stopped status sync during shutdown", records[0]["msg"])
+	requireStatusSyncLogContext(t, root, records[0])
 }
 
 func TestStatusSyncCorrelationLookupFailure(t *testing.T) {

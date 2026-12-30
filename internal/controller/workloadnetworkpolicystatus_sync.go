@@ -127,8 +127,12 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	ctx, span := telemetry.TracerFor(r.tracerProvider, statusSyncScope).Start(ctx, "status-sync", trace.WithNewRoot())
 	defer span.End()
 	fail := func(err error) error {
+		if isStatusSyncCancellation(ctx, err) {
+			r.logger.InfoContext(ctx, "Stopped status sync during shutdown")
+			return err
+		}
 		r.logger.ErrorContext(ctx, "Failed to sync", "err", err)
-		return recordStatusSyncError(span, err)
+		return recordStatusSyncError(ctx, span, err)
 	}
 
 	var wnpList securityv1alpha1.WorkloadNetworkPolicyList
@@ -170,6 +174,10 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	// those without still get clearAllowedViolations + acknowledgeViolationsFromAnnotations.
 	for key, wnp := range wnpByKey {
 		if err := r.processWorkloadNetworkPolicy(ctx, wnp, violationsByWNP[key]); err != nil {
+			if isStatusSyncCancellation(ctx, err) {
+				r.logger.InfoContext(ctx, "Stopped status sync during shutdown", "policy", key)
+				return nil
+			}
 			const message = "Failed to process WorkloadNetworkPolicy"
 			span.RecordError(err)
 			span.SetStatus(codes.Error, message)
@@ -527,7 +535,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	for attempt := 1; ; attempt++ {
 		current, found, err := r.readWorkloadNetworkPolicyFromAPI(policyCtx, key)
 		if err != nil {
-			return recordStatusSyncError(policySpan, err)
+			return recordStatusSyncError(policyCtx, policySpan, err)
 		}
 		if !found {
 			r.logger.DebugContext(policyCtx,
@@ -565,7 +573,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		err = r.Status().Patch(policyCtx, candidate.DeepCopy(), patchBase)
 		if err != nil {
 			if !apierrors.IsConflict(err) || attempt == maxStatusPatchAttempts {
-				return recordStatusSyncError(policySpan,
+				return recordStatusSyncError(policyCtx, policySpan,
 					fmt.Errorf("failed to patch WorkloadNetworkPolicy status for %s: %w", key, err))
 			}
 			r.logger.DebugContext(policyCtx,
@@ -590,15 +598,19 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	r.emitAcknowledgedViolations(policyCtx, acknowledged)
 
 	if err := r.Patch(policyCtx, desired.DeepCopy(), client.MergeFrom(observed)); err != nil {
-		return recordStatusSyncError(policySpan,
+		return recordStatusSyncError(policyCtx, policySpan,
 			fmt.Errorf("failed to patch WorkloadNetworkPolicy annotations for %s: %w", key, err))
 	}
 
 	return nil
 }
 
-func recordStatusSyncError(span trace.Span, err error) error {
-	if span != nil {
+func isStatusSyncCancellation(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
+}
+
+func recordStatusSyncError(ctx context.Context, span trace.Span, err error) error {
+	if span != nil && !isStatusSyncCancellation(ctx, err) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
