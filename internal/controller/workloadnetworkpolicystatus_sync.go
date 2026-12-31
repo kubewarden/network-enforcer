@@ -548,7 +548,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 ) error {
 	now := metav1.NewTime(time.Now())
 	key := wnp.NamespacedName()
-	incoming := batch.traceCandidates(r.violationTraces[key].entries)
+	incoming := batch.latestTraces(len(r.violationTraces[key].entries) != 0)
 
 	policyCtx := ctx
 	var (
@@ -583,11 +583,11 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		acknowledged = candidate.RecomputeStatus(batch.records, now)
 
 		if equality.Semantic.DeepEqual(current.Status, candidate.Status) {
-			r.pruneViolationTraces(key, current, cached)
+			r.commitViolationTraces(key, current, cached)
 			return nil
 		}
 		traces = resolveViolationTraces(cached, incoming, current.Status.Violations,
-			candidate.Status.Violations, acknowledged, attempt)
+			candidate.Status.Violations, acknowledged)
 
 		patchBase := client.MergeFromWithOptions(current.DeepCopy(),
 			client.MergeFromWithOptimisticLock{})
@@ -651,24 +651,26 @@ func (b *violationBatch) add(record securityv1alpha1.ViolationRecord, carrier te
 	b.records = append(b.records, record)
 }
 
-func (b *violationBatch) traceCandidates(
-	cached map[int64]violationTrace,
-) map[securityv1alpha1.ViolationRecordKey]violationTrace {
-	if len(b.records) == 0 || (b.carriers == nil && len(cached) == 0) {
+func (b *violationBatch) latestTraces(hasCachedTraces bool) map[securityv1alpha1.ViolationRecordKey]violationTrace {
+	if len(b.records) == 0 || (b.carriers == nil && !hasCachedTraces) {
 		return nil
 	}
-	candidates := make(map[securityv1alpha1.ViolationRecordKey]violationTrace)
+	latest := make(map[securityv1alpha1.ViolationRecordKey]violationTrace)
 	for i, record := range b.records {
-		key := record.Key()
-		if previous, found := candidates[key]; !found || record.Timestamp.Time.After(previous.timestamp) {
-			candidate := violationTrace{key: key, timestamp: record.Timestamp.Time}
-			if b.carriers != nil {
-				candidate.carrier = b.carriers[i]
-			}
-			candidates[key] = candidate
+		key, timestamp := record.Key(), record.Timestamp.Time
+		if prior, found := latest[key]; found && !timestamp.After(prior.timestamp) {
+			continue
 		}
+		latest[key] = violationTrace{key: key, timestamp: timestamp, carrier: b.carrierAt(i)}
 	}
-	return candidates
+	return latest
+}
+
+func (b *violationBatch) carrierAt(index int) telemetry.TraceCarrier {
+	if b.carriers == nil {
+		return nil
+	}
+	return b.carriers[index]
 }
 
 func resolveViolationTraces(
@@ -676,7 +678,6 @@ func resolveViolationTraces(
 	incoming map[securityv1alpha1.ViolationRecordKey]violationTrace,
 	previous, active []securityv1alpha1.ViolationRecord,
 	acknowledged []securityv1alpha1.AcknowledgedViolationRecord,
-	attempt int,
 ) map[int64]violationTrace {
 	if len(cached) == 0 && len(incoming) == 0 {
 		return nil
@@ -692,11 +693,15 @@ func resolveViolationTraces(
 	resolve := func(record securityv1alpha1.ViolationRecord) {
 		key := record.Key()
 		old := oldByID[record.ID]
-		entry, hadEntry := cached[record.ID]
-		valid := hadEntry && old != nil && entry.matches(old)
-		if candidate, found := incoming[key]; found && (old == nil || old == oldByKey[key]) &&
-			candidate.replaces(old, entry, hadEntry, valid, attempt) {
-			entry, valid = candidate, candidate.carrier != nil || valid
+		entry, valid := cached[record.ID]
+		valid = valid && old != nil && entry.matches(old)
+		if candidate, found := incoming[key]; found && (old == nil || old == oldByKey[key]) {
+			switch {
+			case valid && candidate.preferredTo(entry):
+				entry = candidate
+			case !valid && candidate.carrier != nil && candidate.timestamp.Equal(record.Timestamp.Time):
+				entry, valid = candidate, true
+			}
 		}
 		if valid {
 			if traces == nil {
@@ -714,17 +719,9 @@ func resolveViolationTraces(
 	return traces
 }
 
-func (v violationTrace) replaces(
-	old *securityv1alpha1.ViolationRecord, entry violationTrace, hadEntry, valid bool, attempt int,
-) bool {
-	if old == nil {
-		return true
-	}
-	if valid {
-		return v.timestamp.After(entry.timestamp) ||
-			(v.timestamp.Equal(entry.timestamp) && entry.carrier == nil && v.carrier != nil)
-	}
-	return !v.timestamp.Before(old.Timestamp.Time) || (attempt == 1 && !hadEntry)
+func (v violationTrace) preferredTo(entry violationTrace) bool {
+	return v.timestamp.After(entry.timestamp) ||
+		(v.timestamp.Equal(entry.timestamp) && entry.carrier == nil && v.carrier != nil)
 }
 
 func (v violationTrace) matches(record *securityv1alpha1.ViolationRecord) bool {
@@ -743,29 +740,26 @@ func (r *WorkloadNetworkPolicyStatusSync) cachedViolationTraces(
 	return entry.entries
 }
 
-func (r *WorkloadNetworkPolicyStatusSync) pruneViolationTraces(
-	key types.NamespacedName,
-	current *securityv1alpha1.WorkloadNetworkPolicy,
-	cached map[int64]violationTrace,
-) {
-	if len(cached) == 0 {
-		return
+func activeViolationTraces(
+	records []securityv1alpha1.ViolationRecord,
+	traces map[int64]violationTrace,
+) map[int64]violationTrace {
+	if len(traces) == 0 {
+		return nil
 	}
-	records := current.Status.Violations
-	validCount := 0
+	var active map[int64]violationTrace
 	for i := range records {
 		record := &records[i]
-		if entry, found := cached[record.ID]; found {
-			if entry.matches(record) {
-				validCount++
-			} else {
-				delete(cached, record.ID)
-			}
+		entry, found := traces[record.ID]
+		if !found || !entry.matches(record) {
+			continue
 		}
+		if active == nil {
+			active = make(map[int64]violationTrace)
+		}
+		active[record.ID] = entry
 	}
-	if validCount != len(cached) || validCount == 0 {
-		r.commitViolationTraces(key, current, cached)
-	}
+	return active
 }
 
 func (r *WorkloadNetworkPolicyStatusSync) commitViolationTraces(
@@ -773,17 +767,7 @@ func (r *WorkloadNetworkPolicyStatusSync) commitViolationTraces(
 	desired *securityv1alpha1.WorkloadNetworkPolicy,
 	traces map[int64]violationTrace,
 ) {
-	var active map[int64]violationTrace
-	if len(traces) > 0 {
-		for _, record := range desired.Status.Violations {
-			if entry, found := traces[record.ID]; found {
-				if active == nil {
-					active = make(map[int64]violationTrace)
-				}
-				active[record.ID] = entry
-			}
-		}
-	}
+	active := activeViolationTraces(desired.Status.Violations, traces)
 	if len(active) == 0 {
 		delete(r.violationTraces, key)
 		return

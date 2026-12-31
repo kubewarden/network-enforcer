@@ -163,7 +163,7 @@ func TestViolationTraceCacheRefresh(t *testing.T) {
 	}{
 		{name: "equal fills missing", incoming: incoming, want: incoming},
 		{name: "equal keeps cached", cached: cached, incoming: incoming, want: cached},
-		{name: "older fills missing on first attempt", incoming: incoming, age: -time.Second, want: incoming},
+		{name: "older rejected when provenance is unknown", incoming: incoming, age: -time.Second},
 		{name: "older keeps cached", cached: cached, incoming: incoming, age: -time.Second, want: cached},
 		{name: "newer untraced clears cache", cached: cached, age: time.Second},
 		{name: "newer traced replaces cached", cached: cached, incoming: incoming, age: time.Second, want: incoming},
@@ -183,9 +183,10 @@ func TestViolationTraceCacheRefresh(t *testing.T) {
 			var batch violationBatch
 			batch.add(observation, tc.incoming)
 			require.NoError(t, syncer.processWorkloadNetworkPolicy(t.Context(), wnp, batch))
-			entry := syncer.violationTraces[key].entries[old.ID]
+			entry, found := syncer.violationTraces[key].entries[old.ID]
+			require.Equal(t, tc.cached != nil || tc.want != nil, found)
 			require.Equal(t, tc.want, entry.carrier)
-			if tc.want == nil {
+			if found && tc.want == nil {
 				require.Equal(t, violationTrace{key: old.Key(), timestamp: observation.Timestamp.Time}, entry)
 				var delayed violationBatch
 				delayed.add(observationOf(old), incoming)
@@ -194,6 +195,32 @@ func TestViolationTraceCacheRefresh(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAcknowledgementRejectsOlderDenyWithoutCachedTrace(t *testing.T) {
+	t.Parallel()
+	wnp, stored := wnpWithActiveTraceRecord()
+	wnp.Annotations = wnpWithAckAnnotation(wnp.Name).Annotations
+	cl := statusSyncTraceClient(wnp).Build()
+	syncer := newTestWorkloadNetworkStatusSync(cl)
+	policySpans := recordStatusSyncSpans(t, syncer)
+	ackSpans := tracetest.NewSpanRecorder()
+	syncer.violationTracerProvider = sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(ackSpans),
+	)
+	carrier, _ := newTestViolationTrace(t)
+	delayed := observationOf(stored)
+	delayed.Timestamp = metav1.NewTime(stored.Timestamp.Add(-time.Second))
+	var batch violationBatch
+	batch.add(delayed, carrier)
+
+	require.NoError(t, syncer.processWorkloadNetworkPolicy(t.Context(), wnp, batch))
+	require.Empty(t, ackSpans.Started())
+	require.Len(t, policySpans.Ended(), 1)
+	requireStatusSyncAck(t, syncer, policySpans.Ended()[0], 1)
+	require.NoError(t, cl.Get(t.Context(), wnp.NamespacedName(), wnp))
+	require.Len(t, wnp.Status.AcknowledgedViolations, 1)
+	require.True(t, stored.Timestamp.Equal(&wnp.Status.AcknowledgedViolations[0].Violation.Timestamp))
 }
 
 func TestViolationTraceCachePreservesSubsecondOrdering(t *testing.T) {
@@ -239,7 +266,7 @@ func TestViolationBatchTraceCandidatesAlignAndKeepFirstLatest(t *testing.T) {
 	other.Dest.OwnerName = "other"
 	batch.add(other, nil)
 	require.Equal(t, []telemetry.TraceCarrier{nil, first, second, nil}, batch.carriers)
-	candidates := batch.traceCandidates(nil)
+	candidates := batch.latestTraces(false)
 	require.Equal(t, first, candidates[old.Key()].carrier)
 	require.Contains(t, candidates, other.Key())
 	require.Nil(t, candidates[other.Key()].carrier)
@@ -284,14 +311,18 @@ func TestViolationTraceCachePrunesStaleKeyWithoutStatusPatch(t *testing.T) {
 	t.Parallel()
 	wnp, record := wnpWithActiveTraceRecord()
 	key := wnp.NamespacedName()
-	syncer := newTestWorkloadNetworkStatusSync(statusSyncTraceClient(wnp).Build())
+	cl := statusSyncTraceClient(wnp).Build()
+	syncer := newTestWorkloadNetworkStatusSync(cl)
 	spans := recordStatusSyncSpans(t, syncer)
 	carrier, _ := newTestViolationTrace(t)
-	stale := record
-	stale.DstPort++
 	syncer.commitViolationTraces(key, wnp, map[int64]violationTrace{
-		record.ID: {key: stale.Key(), timestamp: record.Timestamp.Time, carrier: carrier},
+		record.ID: {key: record.Key(), timestamp: record.Timestamp.Time, carrier: carrier},
 	})
+	require.Contains(t, syncer.violationTraces[key].entries, record.ID)
+	var current securityv1alpha1.WorkloadNetworkPolicy
+	require.NoError(t, cl.Get(t.Context(), key, &current))
+	current.Status.Violations[0].DstPort++
+	require.NoError(t, cl.Status().Update(t.Context(), &current))
 
 	require.NoError(t, syncer.processWorkloadNetworkPolicy(t.Context(), wnp, violationBatch{}))
 	require.Empty(t, spans.Started())
