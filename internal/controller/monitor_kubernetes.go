@@ -84,11 +84,11 @@ func (r *LearningReconciler) sendMonitorViolation(
 	dstPort int32,
 ) error {
 	obs := generateViolationObservation(policyName, workload, peer, protocol, direction, dstPort)
-	ctx, span := violation.StartDenySpan(ctx, r.violationTracerProvider, r.provider, obs)
-	defer span.End()
-	r.instruments.RecordDeny(ctx, r.provider, obs.Action)
-	violation.EmitOtelLog(ctx, r.violationOtelLogger, obs)
-	if r.violationBuffer.Record(obs) {
+	denyCtx, span := violation.StartDenySpan(ctx, r.violationTracerProvider, r.provider, obs)
+	r.instruments.RecordDeny(denyCtx, r.provider, obs.Action)
+	violation.EmitOtelLog(denyCtx, r.violationOtelLogger, obs)
+	span.End()
+	if r.violationBuffer.Record(violation.WithDenyTrace(ctx, denyCtx, obs)) {
 		return fmt.Errorf("violation buffer full, dropping violation observation: %v", obs)
 	}
 	return nil

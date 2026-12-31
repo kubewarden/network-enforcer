@@ -57,10 +57,28 @@ type WorkloadNetworkPolicyStatusSync struct {
 	violationBuffer *ringbuf.Buffer[violation.Observation]
 	// metrics counts unattributed violations and attribution disagreements;
 	// nil disables counting.
-	metrics        *attributionMetrics
-	provider       enforcertypes.Provider
-	instruments    *metrics.Instruments
-	tracerProvider trace.TracerProvider
+	metrics                 *attributionMetrics
+	provider                enforcertypes.Provider
+	instruments             *metrics.Instruments
+	tracerProvider          trace.TracerProvider
+	violationTracerProvider trace.TracerProvider
+	violationTraces         map[types.NamespacedName]policyViolationTraces
+}
+
+type policyViolationTraces struct {
+	uid     types.UID
+	entries map[int64]violationTrace
+}
+
+type violationTrace struct {
+	key       securityv1alpha1.ViolationRecordKey
+	timestamp time.Time
+	carrier   telemetry.TraceCarrier
+}
+
+type violationBatch struct {
+	records  []securityv1alpha1.ViolationRecord
+	carriers []telemetry.TraceCarrier
 }
 
 type WorkloadNetworkPolicyStatusSyncConfig struct {
@@ -70,9 +88,10 @@ type WorkloadNetworkPolicyStatusSyncConfig struct {
 	ViolationBuffer *ringbuf.Buffer[violation.Observation]
 	// MetricsRegisterer registers the violation attribution counters; nil
 	// disables them.
-	MetricsRegisterer prometheus.Registerer
-	Provider          enforcertypes.Provider
-	Instruments       *metrics.Instruments
+	MetricsRegisterer       prometheus.Registerer
+	Provider                enforcertypes.Provider
+	Instruments             *metrics.Instruments
+	ViolationTracerProvider trace.TracerProvider
 }
 
 func NewWorkloadNetworkPolicyStatusSync(
@@ -94,15 +113,16 @@ func NewWorkloadNetworkPolicyStatusSync(
 	}
 
 	return &WorkloadNetworkPolicyStatusSync{
-		Client:          c,
-		APIReader:       apiReader,
-		updateInterval:  config.UpdateInterval,
-		eventLogger:     config.EventLogger,
-		logger:          logger.With("logger", "WorkloadNetworkPolicyStatusSync"),
-		violationBuffer: config.ViolationBuffer,
-		metrics:         m,
-		provider:        config.Provider,
-		instruments:     config.Instruments,
+		Client:                  c,
+		APIReader:               apiReader,
+		updateInterval:          config.UpdateInterval,
+		eventLogger:             config.EventLogger,
+		logger:                  logger.With("logger", "WorkloadNetworkPolicyStatusSync"),
+		violationBuffer:         config.ViolationBuffer,
+		metrics:                 m,
+		provider:                config.Provider,
+		instruments:             config.Instruments,
+		violationTracerProvider: config.ViolationTracerProvider,
 	}, nil
 }
 
@@ -146,6 +166,11 @@ func (r *WorkloadNetworkPolicyStatusSync) sync(ctx context.Context) error {
 	for i := range wnpList.Items {
 		key := types.NamespacedName{Namespace: wnpList.Items[i].Namespace, Name: wnpList.Items[i].Name}
 		wnpByKey[key] = &wnpList.Items[i]
+	}
+	for key := range r.violationTraces {
+		if _, found := wnpByKey[key]; !found {
+			delete(r.violationTraces, key)
+		}
 	}
 
 	// Build ownership index: NetworkPolicy key -> owning WNP key.
@@ -245,8 +270,8 @@ func (r *WorkloadNetworkPolicyStatusSync) correlateViolationsToWNPs(
 	ownedIndex map[types.NamespacedName]*types.NamespacedName,
 	wnpByKey map[types.NamespacedName]*securityv1alpha1.WorkloadNetworkPolicy,
 	duplicates map[wnpTarget]struct{},
-) map[types.NamespacedName][]securityv1alpha1.ViolationRecord {
-	result := make(map[types.NamespacedName][]securityv1alpha1.ViolationRecord)
+) map[types.NamespacedName]violationBatch {
+	result := make(map[types.NamespacedName]violationBatch)
 
 	for _, obs := range scraped {
 		wnpKey, reason := r.attributeViolation(ctx, obs, ownedIndex, wnpByKey, duplicates)
@@ -271,9 +296,9 @@ func (r *WorkloadNetworkPolicyStatusSync) correlateViolationsToWNPs(
 		// the reported enforcing object (or be absent from the observation).
 		violationInfo.DenyingPolicyNamespace = wnpKey.Namespace
 		violationInfo.DenyingPolicyName = wnpKey.Name
-		result[wnpKey] = append(result[wnpKey], securityv1alpha1.ViolationRecord{
-			ViolationInfo: violationInfo,
-		})
+		batch := result[wnpKey]
+		batch.add(securityv1alpha1.ViolationRecord{ViolationInfo: violationInfo}, obs.TraceCarrier)
+		result[wnpKey] = batch
 	}
 
 	return result
@@ -519,10 +544,11 @@ func (r *WorkloadNetworkPolicyStatusSync) reportedOwningWNP(
 func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	ctx context.Context,
 	wnp *securityv1alpha1.WorkloadNetworkPolicy,
-	violations []securityv1alpha1.ViolationRecord,
+	batch violationBatch,
 ) error {
 	now := metav1.NewTime(time.Now())
 	key := wnp.NamespacedName()
+	incoming := batch.traceCandidates(r.violationTraces[key].entries)
 
 	policyCtx := ctx
 	var (
@@ -530,6 +556,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		observed     *securityv1alpha1.WorkloadNetworkPolicy
 		desired      *securityv1alpha1.WorkloadNetworkPolicy
 		acknowledged []securityv1alpha1.AcknowledgedViolationRecord
+		traces       map[int64]violationTrace
 	)
 
 	for attempt := 1; ; attempt++ {
@@ -538,23 +565,29 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 			return recordStatusSyncError(policyCtx, policySpan, err)
 		}
 		if !found {
+			delete(r.violationTraces, key)
 			r.logger.DebugContext(policyCtx,
 				"WorkloadNetworkPolicy no longer exists, dropping its observations", "policy", key)
 			return nil
 		}
 		if current.UID != wnp.UID {
+			delete(r.violationTraces, key)
 			r.logger.DebugContext(policyCtx,
 				"WorkloadNetworkPolicy was recreated, dropping observations attributed to the previous object",
 				"policy", key, "listedUID", wnp.UID, "currentUID", current.UID)
 			return nil
 		}
 
+		cached := r.cachedViolationTraces(key, current.UID)
 		candidate := current.DeepCopy()
-		acknowledged = candidate.RecomputeStatus(violations, now)
+		acknowledged = candidate.RecomputeStatus(batch.records, now)
 
 		if equality.Semantic.DeepEqual(current.Status, candidate.Status) {
+			r.pruneViolationTraces(key, current, cached)
 			return nil
 		}
+		traces = resolveViolationTraces(cached, incoming, current.Status.Violations,
+			candidate.Status.Violations, acknowledged, attempt)
 
 		patchBase := client.MergeFromWithOptions(current.DeepCopy(),
 			client.MergeFromWithOptimisticLock{})
@@ -564,7 +597,7 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 				Start(ctx, "status-sync.policy", trace.WithAttributes(
 					attribute.String("network_enforcer.status_sync.policy.namespace", key.Namespace),
 					attribute.String("network_enforcer.status_sync.policy.name", key.Name),
-					attribute.Int("network_enforcer.status_sync.incoming_violation_count", len(violations)),
+					attribute.Int("network_enforcer.status_sync.incoming_violation_count", len(batch.records)),
 					statusSyncAcknowledgedCount.Int(0),
 					statusSyncCommitted.Bool(false),
 				))
@@ -587,15 +620,18 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 		break
 	}
 
+	r.commitViolationTraces(key, desired, traces)
 	policySpan.SetAttributes(statusSyncAcknowledgedCount.Int(len(acknowledged)), statusSyncCommitted.Bool(true))
-	r.instruments.RecordViolations(policyCtx, r.provider, int64(len(violations)))
+	r.instruments.RecordViolations(policyCtx, r.provider, int64(len(batch.records)))
 	r.logger.DebugContext(policyCtx, "Updated WorkloadNetworkPolicy status",
 		"policy", key,
-		"violations", len(violations),
+		"violations", len(batch.records),
 		"acknowledged", len(acknowledged),
 		"activeCount", desired.Status.ActiveViolationCount)
 
-	r.emitAcknowledgedViolations(policyCtx, acknowledged)
+	for _, ack := range acknowledged {
+		r.emitAcknowledgedViolationOtelLog(policyCtx, ack, traces[ack.Violation.ID].carrier)
+	}
 
 	if err := r.Patch(policyCtx, desired.DeepCopy(), client.MergeFrom(observed)); err != nil {
 		return recordStatusSyncError(policyCtx, policySpan,
@@ -603,6 +639,159 @@ func (r *WorkloadNetworkPolicyStatusSync) processWorkloadNetworkPolicy(
 	}
 
 	return nil
+}
+
+func (b *violationBatch) add(record securityv1alpha1.ViolationRecord, carrier telemetry.TraceCarrier) {
+	if b.carriers == nil && carrier != nil {
+		b.carriers = make([]telemetry.TraceCarrier, len(b.records), len(b.records)+1)
+	}
+	if b.carriers != nil {
+		b.carriers = append(b.carriers, carrier)
+	}
+	b.records = append(b.records, record)
+}
+
+func (b *violationBatch) traceCandidates(
+	cached map[int64]violationTrace,
+) map[securityv1alpha1.ViolationRecordKey]violationTrace {
+	if len(b.records) == 0 || (b.carriers == nil && len(cached) == 0) {
+		return nil
+	}
+	candidates := make(map[securityv1alpha1.ViolationRecordKey]violationTrace)
+	for i, record := range b.records {
+		key := record.Key()
+		if previous, found := candidates[key]; !found || record.Timestamp.Time.After(previous.timestamp) {
+			candidate := violationTrace{key: key, timestamp: record.Timestamp.Time}
+			if b.carriers != nil {
+				candidate.carrier = b.carriers[i]
+			}
+			candidates[key] = candidate
+		}
+	}
+	return candidates
+}
+
+func resolveViolationTraces(
+	cached map[int64]violationTrace,
+	incoming map[securityv1alpha1.ViolationRecordKey]violationTrace,
+	previous, active []securityv1alpha1.ViolationRecord,
+	acknowledged []securityv1alpha1.AcknowledgedViolationRecord,
+	attempt int,
+) map[int64]violationTrace {
+	if len(cached) == 0 && len(incoming) == 0 {
+		return nil
+	}
+	oldByID := make(map[int64]*securityv1alpha1.ViolationRecord, len(previous))
+	oldByKey := make(map[securityv1alpha1.ViolationRecordKey]*securityv1alpha1.ViolationRecord, len(previous))
+	for i := range previous {
+		record := &previous[i]
+		oldByID[record.ID] = record
+		oldByKey[record.Key()] = record
+	}
+	var traces map[int64]violationTrace
+	resolve := func(record securityv1alpha1.ViolationRecord) {
+		key := record.Key()
+		old := oldByID[record.ID]
+		entry, hadEntry := cached[record.ID]
+		valid := hadEntry && old != nil && entry.matches(old)
+		if candidate, found := incoming[key]; found && (old == nil || old == oldByKey[key]) &&
+			candidate.replaces(old, entry, hadEntry, valid, attempt) {
+			entry, valid = candidate, candidate.carrier != nil || valid
+		}
+		if valid {
+			if traces == nil {
+				traces = make(map[int64]violationTrace)
+			}
+			traces[record.ID] = entry
+		}
+	}
+	for _, record := range active {
+		resolve(record)
+	}
+	for _, ack := range acknowledged {
+		resolve(ack.Violation)
+	}
+	return traces
+}
+
+func (v violationTrace) replaces(
+	old *securityv1alpha1.ViolationRecord, entry violationTrace, hadEntry, valid bool, attempt int,
+) bool {
+	if old == nil {
+		return true
+	}
+	if valid {
+		return v.timestamp.After(entry.timestamp) ||
+			(v.timestamp.Equal(entry.timestamp) && entry.carrier == nil && v.carrier != nil)
+	}
+	return !v.timestamp.Before(old.Timestamp.Time) || (attempt == 1 && !hadEntry)
+}
+
+func (v violationTrace) matches(record *securityv1alpha1.ViolationRecord) bool {
+	return v.key == record.Key() && v.timestamp.Truncate(time.Second).Equal(record.Timestamp.Time.Truncate(time.Second))
+}
+
+func (r *WorkloadNetworkPolicyStatusSync) cachedViolationTraces(
+	key types.NamespacedName,
+	uid types.UID,
+) map[int64]violationTrace {
+	entry := r.violationTraces[key]
+	if entry.uid != uid {
+		delete(r.violationTraces, key)
+		return nil
+	}
+	return entry.entries
+}
+
+func (r *WorkloadNetworkPolicyStatusSync) pruneViolationTraces(
+	key types.NamespacedName,
+	current *securityv1alpha1.WorkloadNetworkPolicy,
+	cached map[int64]violationTrace,
+) {
+	if len(cached) == 0 {
+		return
+	}
+	records := current.Status.Violations
+	validCount := 0
+	for i := range records {
+		record := &records[i]
+		if entry, found := cached[record.ID]; found {
+			if entry.matches(record) {
+				validCount++
+			} else {
+				delete(cached, record.ID)
+			}
+		}
+	}
+	if validCount != len(cached) || validCount == 0 {
+		r.commitViolationTraces(key, current, cached)
+	}
+}
+
+func (r *WorkloadNetworkPolicyStatusSync) commitViolationTraces(
+	key types.NamespacedName,
+	desired *securityv1alpha1.WorkloadNetworkPolicy,
+	traces map[int64]violationTrace,
+) {
+	var active map[int64]violationTrace
+	if len(traces) > 0 {
+		for _, record := range desired.Status.Violations {
+			if entry, found := traces[record.ID]; found {
+				if active == nil {
+					active = make(map[int64]violationTrace)
+				}
+				active[record.ID] = entry
+			}
+		}
+	}
+	if len(active) == 0 {
+		delete(r.violationTraces, key)
+		return
+	}
+	if r.violationTraces == nil {
+		r.violationTraces = make(map[types.NamespacedName]policyViolationTraces)
+	}
+	r.violationTraces[key] = policyViolationTraces{uid: desired.UID, entries: active}
 }
 
 func isStatusSyncCancellation(ctx context.Context, err error) bool {
@@ -637,19 +826,19 @@ func (r *WorkloadNetworkPolicyStatusSync) readWorkloadNetworkPolicyFromAPI(
 	return wnp, true, nil
 }
 
-func (r *WorkloadNetworkPolicyStatusSync) emitAcknowledgedViolations(
-	ctx context.Context,
-	acknowledgements []securityv1alpha1.AcknowledgedViolationRecord,
-) {
-	for _, ack := range acknowledgements {
-		r.emitAcknowledgedViolationOtelLog(ctx, ack)
-	}
-}
-
 func (r *WorkloadNetworkPolicyStatusSync) emitAcknowledgedViolationOtelLog(
 	ctx context.Context,
 	ack securityv1alpha1.AcknowledgedViolationRecord,
+	carrier telemetry.TraceCarrier,
 ) {
+	if r.eventLogger == nil {
+		return
+	}
+	if parentCtx, ok := telemetry.ExtractTraceContext(ctx, carrier); ok {
+		var span trace.Span
+		ctx, span = violation.StartAcknowledgementSpan(parentCtx, r.violationTracerProvider, ack)
+		defer span.End()
+	}
 	violation := ack.Violation
 	var rec otellog.Record
 	rec.SetEventName(eventNamePolicyViolationAcknowledged)
@@ -675,9 +864,7 @@ func (r *WorkloadNetworkPolicyStatusSync) emitAcknowledgedViolationOtelLog(
 		attribute.String("denyingPolicy.name", violation.DenyingPolicyName),
 	)
 
-	if r.eventLogger != nil {
-		r.eventLogger.Emit(ctx, rec)
-	}
+	r.eventLogger.Emit(ctx, rec)
 }
 
 var _ manager.Runnable = (*WorkloadNetworkPolicyStatusSync)(nil)

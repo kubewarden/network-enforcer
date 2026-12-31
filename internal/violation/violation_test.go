@@ -1,7 +1,9 @@
 package violation
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -13,11 +15,14 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/types"
 )
 
@@ -61,6 +66,21 @@ func TestObservationCarriesViolationInfo(t *testing.T) {
 	require.Equal(t, securityv1alpha1.WorkloadNetworkPolicyModeMonitor, obs.Action)
 	require.Equal(t, securityv1alpha1.PolicyBackendIstio, obs.Provider)
 	require.Equal(t, "spiffe://cluster.local/ns/default/sa/http-client-sa", obs.Source.Identity)
+}
+
+func TestObservationJSONLogOmitsTraceCarrier(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	obs := testObservation()
+	logger.InfoContext(t.Context(), "Observation without trace", "observation", obs)
+	obs.TraceCarrier = telemetry.TraceCarrier{"traceparent": "carried context"}
+	logger.InfoContext(t.Context(), "Observation with trace", "observation", obs)
+
+	require.Contains(t, buf.String(), "http-server-1")
+	require.NotContains(t, buf.String(), "TraceCarrier")
+	require.NotContains(t, buf.String(), "traceparent")
+	require.NotContains(t, buf.String(), "carried context")
 }
 
 func TestEmitOtelLogSchema(t *testing.T) {
@@ -133,6 +153,66 @@ func (*recordingLogProcessor) ForceFlush(context.Context) error                 
 func (p *recordingLogProcessor) OnEmit(_ context.Context, record *sdklog.Record) error {
 	p.records = append(p.records, record.Clone())
 	return nil
+}
+
+func TestWithDenyTraceAndStartAcknowledgementSpan(t *testing.T) {
+	t.Parallel()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(recorder),
+	)
+	parent, parentSpan := provider.Tracer(t.Name()).Start(t.Context(), "producer")
+	defer parentSpan.End()
+	obs := testObservation()
+	denyCtx, deny := StartDenySpan(parent, provider, types.ProviderIstio, obs)
+	deny.End()
+
+	buffered := WithDenyTrace(parent, denyCtx, obs)
+	require.Nil(t, obs.TraceCarrier)
+	require.Equal(t, obs.ViolationInfo, buffered.ViolationInfo)
+	ackParent, ok := telemetry.ExtractTraceContext(t.Context(), buffered.TraceCarrier)
+	require.True(t, ok)
+	denySC := deny.SpanContext()
+	require.Equal(t, denySC.WithRemote(true), trace.SpanContextFromContext(ackParent))
+	require.NotEqual(t, parentSpan.SpanContext().SpanID(), denySC.SpanID())
+	require.NotNil(t, WithDenyTrace(t.Context(), denyCtx, obs).TraceCarrier)
+
+	ackCtx, ack := StartAcknowledgementSpan(ackParent, provider, securityv1alpha1.AcknowledgedViolationRecord{
+		Violation: securityv1alpha1.ViolationRecord{ID: 42, ViolationInfo: securityv1alpha1.ViolationInfo{
+			DenyingPolicyNamespace: "default", DenyingPolicyName: "policy",
+		}},
+		Reason: "known",
+	})
+	ack.End()
+	require.Equal(t, denySC.TraceID(), trace.SpanContextFromContext(ackCtx).TraceID())
+	require.Len(t, recorder.Ended(), 2)
+	span := recorder.Ended()[1]
+	require.Equal(t, "violation.acknowledge", span.Name())
+	require.Equal(t, recorder.Ended()[0].InstrumentationScope(), span.InstrumentationScope())
+	require.Equal(t, denySC.WithRemote(true), span.Parent())
+	require.ElementsMatch(t, []attribute.KeyValue{
+		attribute.Int64("violation.id", 42),
+		attribute.String("violation.reason", "known"),
+		attribute.String(otelAttrPolicyNamespace, "default"),
+		attribute.String(otelAttrPolicyName, "policy"),
+	}, span.Attributes())
+}
+
+func TestWithDenyTraceNoopAllocations(t *testing.T) {
+	parent, parentSpan := sdktrace.NewTracerProvider().Tracer(t.Name()).Start(t.Context(), "ambient")
+	defer parentSpan.End()
+	obs := testObservation()
+	denyCtx, deny := StartDenySpan(parent, noop.NewTracerProvider(), types.ProviderIstio, obs)
+	defer deny.End()
+	require.True(t, parentSpan.SpanContext().Equal(trace.SpanContextFromContext(denyCtx)))
+
+	var buffered Observation
+	allocations := testing.AllocsPerRun(100, func() { buffered = WithDenyTrace(parent, denyCtx, obs) })
+	require.Zero(t, allocations)
+	require.Equal(t, obs, buffered)
+	var noContext context.Context
+	require.Equal(t, obs, WithDenyTrace(parent, noContext, obs))
+	require.Equal(t, obs, WithDenyTrace(parent, t.Context(), obs))
 }
 
 func TestDenySpanMatchesLogRecord(t *testing.T) {

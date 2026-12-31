@@ -12,11 +12,13 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/violation"
 )
 
@@ -39,7 +41,9 @@ func TestSendMonitorViolationEmitsDenySpan(t *testing.T) {
 	logger := &spanContextLogger{}
 	r := newTestLearningReconciler(t, nil)
 	r.violationOtelLogger = logger
-	r.violationTracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	r.violationTracerProvider = sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(recorder),
+	)
 	r.violationBuffer = ringbuf.NewWithSize[violation.Observation](1)
 	workload := &securityv1alpha1.WorkloadRef{Namespace: "default", OwnerName: "frontend"}
 	peer := &securityv1alpha1.WorkloadRef{Namespace: "default", OwnerName: "backend"}
@@ -64,4 +68,28 @@ func TestSendMonitorViolationEmitsDenySpan(t *testing.T) {
 		[]trace.SpanContext{spans[0].SpanContext(), spans[1].SpanContext()},
 		logger.spanContexts,
 	)
+	buffered := r.violationBuffer.Drain()
+	require.Len(t, buffered, 1)
+	ctx, ok := telemetry.ExtractTraceContext(t.Context(), buffered[0].TraceCarrier)
+	require.True(t, ok)
+	require.Equal(t, spans[1].SpanContext().WithRemote(true), trace.SpanContextFromContext(ctx))
+}
+
+func TestSendMonitorViolationWithNoopTracerStoresNoCarrier(t *testing.T) {
+	t.Parallel()
+	ctx, parent := sdktrace.NewTracerProvider().Tracer(t.Name()).Start(t.Context(), "ambient")
+	defer parent.End()
+	r := newTestLearningReconciler(t, nil)
+	r.violationTracerProvider = noop.NewTracerProvider()
+	r.violationBuffer = ringbuf.NewWithSize[violation.Observation](1)
+	workload, peer := deploymentRef("frontend"), offClusterPeer()
+
+	require.NoError(t, r.sendMonitorViolation(ctx, "policy", &workload, &peer, corev1.ProtocolTCP,
+		networkingv1.PolicyTypeEgress, 8080))
+	require.Error(t, r.sendMonitorViolation(ctx, "policy", &workload, &peer, corev1.ProtocolTCP,
+		networkingv1.PolicyTypeIngress, 8080))
+	buffered := r.violationBuffer.Drain()
+	require.Len(t, buffered, 1)
+	require.Equal(t, networkingv1.PolicyTypeIngress, buffered[0].Direction)
+	require.Nil(t, buffered[0].TraceCarrier)
 }

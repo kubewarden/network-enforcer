@@ -406,7 +406,7 @@ func TestCorrelateViolationsToWNPs(t *testing.T) {
 		t.Context(), observations, fx.ownedIndex, fx.wnpByKey, duplicateTargets(fx.wnpByKey))
 
 	require.Len(t, result, 1)
-	records := result[wnpKey("frontend-egress")]
+	records := result[wnpKey("frontend-egress")].records
 	// Dedup by key happens later in RecomputeStatus, so all three are here.
 	require.Len(t, records, 3)
 	for _, rec := range records {
@@ -457,7 +457,7 @@ func TestAttributeViolationOffClusterEgressPeer(t *testing.T) {
 				t.Context(), []violation.Observation{tt.obs}, fx.ownedIndex, fx.wnpByKey,
 				duplicateTargets(fx.wnpByKey))
 
-			records := result[wnpKey("frontend-egress")]
+			records := result[wnpKey("frontend-egress")].records
 			require.Len(t, records, 1)
 			require.Equal(t, offClusterPeer(), records[0].Dest)
 			require.Equal(t, 0, testutil.CollectAndCount(m.unattributed))
@@ -509,7 +509,7 @@ func TestProcessWorkloadNetworkPolicy_TwoPhasePatch(t *testing.T) {
 		},
 	}
 
-	err := sync.processWorkloadNetworkPolicy(context.Background(), wnp, violations)
+	err := sync.processWorkloadNetworkPolicy(context.Background(), wnp, violationBatch{records: violations})
 	require.NoError(t, err)
 
 	// Verify the status was written.
@@ -744,7 +744,11 @@ func TestSyncClearsViolationsWithNoNewScrapedViolations(t *testing.T) {
 	allowed := observationOf(wnp.Status.Violations[0])
 	require.NoError(
 		t,
-		sync.processWorkloadNetworkPolicy(t.Context(), &updatedWNP, []securityv1alpha1.ViolationRecord{allowed}),
+		sync.processWorkloadNetworkPolicy(
+			t.Context(),
+			&updatedWNP,
+			violationBatch{records: []securityv1alpha1.ViolationRecord{allowed}},
+		),
 	)
 	nettestutil.AssertCounter(t, reader, "network_enforcer_violations_recorded_total", 1, provider)
 	require.NoError(t, fakeClient.Get(t.Context(), wnp.NamespacedName(), &updatedWNP))
@@ -791,7 +795,7 @@ func TestTwoPhasePatchConflict(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, sync.processWorkloadNetworkPolicy(t.Context(), wnp, violations))
+	require.NoError(t, sync.processWorkloadNetworkPolicy(t.Context(), wnp, violationBatch{records: violations}))
 
 	// The existing annotation should still be present.
 	var updatedWNP securityv1alpha1.WorkloadNetworkPolicy
@@ -909,7 +913,7 @@ func TestProcessWorkloadNetworkPolicyKeepsConcurrentRecords(t *testing.T) {
 
 	sync := newTestWorkloadNetworkStatusSync(fakeClient)
 	require.NoError(t, sync.processWorkloadNetworkPolicy(
-		t.Context(), stale, []securityv1alpha1.ViolationRecord{observationOf(a)}))
+		t.Context(), stale, violationBatch{records: []securityv1alpha1.ViolationRecord{observationOf(a)}}))
 
 	var updated securityv1alpha1.WorkloadNetworkPolicy
 	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: "ns1", Name: "policy-1"}, &updated))
@@ -963,7 +967,7 @@ func TestProcessWorkloadNetworkPolicyRetriesConflictFromAPIRead(t *testing.T) {
 	sync.APIReader = inner
 
 	require.NoError(t, sync.processWorkloadNetworkPolicy(
-		t.Context(), wnp.DeepCopy(), []securityv1alpha1.ViolationRecord{observationOf(a)}))
+		t.Context(), wnp.DeepCopy(), violationBatch{records: []securityv1alpha1.ViolationRecord{observationOf(a)}}))
 	require.Equal(t, 2, recorder.statusPatches, "one conflicted attempt plus one successful retry")
 
 	var updated securityv1alpha1.WorkloadNetworkPolicy
@@ -1004,7 +1008,7 @@ func TestProcessWorkloadNetworkPolicySkipsRecreatedPolicy(t *testing.T) {
 	stale := wnp.DeepCopy()
 	stale.UID = "deleted-uid"
 	require.NoError(t, sync.processWorkloadNetworkPolicy(
-		t.Context(), stale, []securityv1alpha1.ViolationRecord{observationOf(a)}))
+		t.Context(), stale, violationBatch{records: []securityv1alpha1.ViolationRecord{observationOf(a)}}))
 
 	require.Equal(t, 0, recorder.statusPatches, "observations for the previous object must not be applied")
 	var updated securityv1alpha1.WorkloadNetworkPolicy
@@ -1035,7 +1039,7 @@ func TestProcessWorkloadNetworkPolicyIdleCycleDoesNotWrite(t *testing.T) {
 
 	recorder := &statusPatchRecorder{Client: inner}
 	sync := newTestWorkloadNetworkStatusSync(recorder)
-	require.NoError(t, sync.processWorkloadNetworkPolicy(t.Context(), wnp.DeepCopy(), nil))
+	require.NoError(t, sync.processWorkloadNetworkPolicy(t.Context(), wnp.DeepCopy(), violationBatch{}))
 	require.Equal(t, 0, recorder.statusPatches, "an idle periodic sync must not write status")
 	require.Equal(t, 0, sync.getOtelLogger().Count())
 }

@@ -351,6 +351,7 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			scraper := NewIstioScraper(IstioScraperConfig{
 				Logger: slog.New(slog.DiscardHandler), ViolationOtelLogger: logger, TracerProvider: provider,
 				ViolationTracerProvider: violationProvider,
+				ViolationBuffer:         ringbuf.New[violation.Observation](),
 			})
 			var dialSpan, rpcSpan trace.SpanContext
 			scraper.ConfigurePulling(IstioPullConfig{
@@ -375,12 +376,15 @@ func TestScrapeOnceRecordsBatchSpan(t *testing.T) {
 			require.True(t, span.SpanContext().Equal(dialSpan))
 			require.True(t, span.SpanContext().Equal(rpcSpan))
 			denies := denyRecorder.Ended()
+			buffered := scraper.ViolationBuffer.Drain()
 			require.Len(t, denies, len(tc.denyStatuses))
 			require.Len(t, logger.spanContexts, len(tc.denyStatuses))
+			require.Len(t, buffered, len(tc.denyStatuses))
 			for i, deny := range denies {
 				require.Equal(t, spanNameDeny, deny.Name())
 				require.Equal(t, tc.denyStatuses[i], deny.Status().Code)
 				require.True(t, span.SpanContext().Equal(deny.Parent()))
+				requireBufferedDenySpan(t, buffered[len(buffered)-1-i], deny)
 				require.True(t, deny.SpanContext().Equal(logger.spanContexts[i]))
 				require.Contains(t, deny.Attributes(), attribute.String("provider", "istio"))
 				require.Contains(t, deny.Attributes(), attribute.String("direction", "Ingress"))

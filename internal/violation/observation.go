@@ -11,6 +11,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 
 	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 )
 
 // Observation is the common in-flight representation produced by the backend
@@ -30,6 +31,8 @@ type Observation struct {
 	// Action is set by the producer (the istio watcher knows whether the
 	// event is a monitor dry-run or a protect enforcement).
 	securityv1alpha1.ViolationInfo
+
+	TraceCarrier telemetry.TraceCarrier `json:"-"`
 
 	// Provider is the backend that observed the violation. It is carried only
 	// in-flight: an observation may match no policy (the key security signal)

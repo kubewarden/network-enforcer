@@ -29,12 +29,21 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	securityv1alpha1 "github.com/kubewarden/network-enforcer/api/v1alpha1"
 	"github.com/kubewarden/network-enforcer/internal/certsource"
+	"github.com/kubewarden/network-enforcer/internal/controller"
 	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	pb "github.com/kubewarden/network-enforcer/internal/scraper/goldmane"
+	"github.com/kubewarden/network-enforcer/internal/telemetry"
 	"github.com/kubewarden/network-enforcer/internal/types"
 	"github.com/kubewarden/network-enforcer/internal/violation"
+	"github.com/kubewarden/network-enforcer/internal/workload"
 )
 
 const (
@@ -358,11 +367,14 @@ func TestCalicoAggregateSpanIsParentOfDeny(t *testing.T) {
 		require.Equal(t, spanNameAggregate, aggregate.Name())
 	}
 	require.Equal(t, codes.Error, aggregates[2].Status().Code)
+	buffered := s.ViolationBuffer.Drain()
+	require.Len(t, buffered, 2)
 	for i, aggregate := range []sdktrace.ReadOnlySpan{aggregates[0], aggregates[3]} {
 		// The deny is an error, but the aggregate that contains it is not.
 		require.Equal(t, codes.Unset, aggregate.Status().Code)
 		require.Equal(t, aggregate.SpanContext(), denies[i].Parent())
 		requireProtectDenySpan(t, denies[i], "calico", "Ingress")
+		requireBufferedDenySpan(t, buffered[len(buffered)-1-i], denies[i])
 	}
 	require.Equal(t,
 		[]trace.SpanContext{denies[0].SpanContext(), denies[1].SpanContext()},
@@ -381,7 +393,21 @@ func TestCiliumDenySpan(t *testing.T) {
 		ViolationOtelLogger:     logger,
 		ViolationTracerProvider: violationProvider,
 	})
-	flow := &flowpb.Flow{
+	s.handleFlow(t.Context(), ciliumIngressDenyFlow())
+	s.handleFlow(t.Context(), flowResponse(&flowpb.Flow{IsReply: wrapperspb.Bool(true)}))
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.False(t, spans[0].Parent().IsValid())
+	requireProtectDenySpan(t, spans[0], "cilium", "Ingress")
+	require.Equal(t, []trace.SpanContext{spans[0].SpanContext()}, logger.spanContexts)
+	buffered := s.ViolationBuffer.Drain()
+	require.Len(t, buffered, 1)
+	requireBufferedDenySpan(t, buffered[0], spans[0])
+}
+
+func ciliumIngressDenyFlow() *hubbleObserver.GetFlowsResponse {
+	return flowResponse(&flowpb.Flow{
 		Verdict:          flowpb.Verdict_DROPPED,
 		DropReasonDesc:   flowpb.DropReason_POLICY_DENIED,
 		TrafficDirection: flowpb.TrafficDirection_INGRESS,
@@ -392,16 +418,86 @@ func TestCiliumDenySpan(t *testing.T) {
 			Namespace: "default",
 			Workloads: []*flowpb.Workload{{Name: "server", Kind: "StatefulSet"}},
 		},
-	}
+	})
+}
 
-	s.handleFlow(t.Context(), flowResponse(flow))
-	s.handleFlow(t.Context(), flowResponse(&flowpb.Flow{IsReply: wrapperspb.Bool(true)}))
+func TestBufferedCiliumViolationAcknowledgementTrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		provider, recorder := newScrapeTestTracerProvider()
+		logger := &fakeOtelEventLogger{}
+		buffer := ringbuf.New[violation.Observation]()
+		server, serverOwner := newLearningObjects("server-0", "server", map[string]string{"app": "server"})
+		wnp := &securityv1alpha1.WorkloadNetworkPolicy{}
+		wnp.Name, wnp.Namespace, wnp.UID = "cilium-policy", server.Namespace, "cilium-policy-uid"
+		wnp.Spec = securityv1alpha1.WorkloadNetworkPolicySpec{
+			TargetRef: securityv1alpha1.WorkloadTargetRef{Kind: "StatefulSet", Name: serverOwner.Name},
+			Direction: networkingv1.PolicyTypeIngress,
+			Mode:      securityv1alpha1.WorkloadNetworkPolicyModeProtect,
+			Backend:   securityv1alpha1.PolicyBackendKubernetes,
+			Kubernetes: &networkingv1.NetworkPolicySpec{
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			},
+		}
+		scheme := runtime.NewScheme()
+		require.NoError(t, securityv1alpha1.AddToScheme(scheme))
+		require.NoError(t, appsv1.AddToScheme(scheme))
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, networkingv1.AddToScheme(scheme))
+		cl := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(wnp).
+			WithIndex(wnp, workload.WNPTargetIndexField, workload.IndexWNPByTarget).
+			WithObjects(wnp, server, serverOwner).Build()
+		s := newTestCiliumScraper(CiliumScraperConfig{
+			Client: cl, ViolationBuffer: buffer, ViolationOtelLogger: logger, ViolationTracerProvider: provider,
+		})
+		syncer, err := controller.NewWorkloadNetworkPolicyStatusSync(cl, cl, slog.New(slog.DiscardHandler),
+			&controller.WorkloadNetworkPolicyStatusSyncConfig{
+				UpdateInterval: time.Second, EventLogger: logger, ViolationBuffer: buffer,
+				ViolationTracerProvider: provider,
+			})
+		require.NoError(t, err)
 
-	spans := recorder.Ended()
-	require.Len(t, spans, 1)
-	require.False(t, spans[0].Parent().IsValid())
-	requireProtectDenySpan(t, spans[0], "cilium", "Ingress")
-	require.Equal(t, []trace.SpanContext{spans[0].SpanContext()}, logger.spanContexts)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- syncer.Start(ctx) }()
+		defer func() {
+			cancel()
+			require.NoError(t, <-done)
+		}()
+		s.handleFlow(ctx, ciliumIngressDenyFlow())
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.NoError(t, cl.Get(ctx, wnp.NamespacedName(), wnp))
+		require.Len(t, wnp.Status.Violations, 1)
+		require.Zero(t, wnp.Status.Violations[0].ID)
+		require.Empty(t, buffer.Drain())
+		require.Len(t, logger.emitted, 1)
+		require.Len(t, recorder.Ended(), 1)
+		wnp.Annotations = map[string]string{securityv1alpha1.ViolationAcknowledgePrefix + "0": "reviewed"}
+		require.NoError(t, cl.Update(ctx, wnp))
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		spans := recorder.Ended()
+		require.Len(t, spans, 2)
+		deny, ack := spans[0], spans[1]
+		require.Equal(t, spanNameDeny, deny.Name())
+		require.Equal(t, "violation.acknowledge", ack.Name())
+		require.Equal(t, deny.SpanContext().WithRemote(true), ack.Parent())
+		require.Equal(t, 2*time.Second, ack.StartTime().Sub(deny.EndTime()))
+		require.Len(t, logger.emitted, 2)
+		require.Equal(t, "policy_violation_acknowledged", logger.emitted[1].EventName())
+		require.Equal(t, logger.spanContexts[0].TraceID(), logger.spanContexts[1].TraceID())
+		require.Equal(t, ack.SpanContext(), logger.spanContexts[1])
+	})
+}
+
+func requireBufferedDenySpan(t *testing.T, buffered violation.Observation, deny sdktrace.ReadOnlySpan) {
+	t.Helper()
+	ctx, ok := telemetry.ExtractTraceContext(t.Context(), buffered.TraceCarrier)
+	require.True(t, ok)
+	require.Equal(t, deny.SpanContext().WithRemote(true), trace.SpanContextFromContext(ctx))
 }
 
 func requireProtectDenySpan(t *testing.T, span sdktrace.ReadOnlySpan, provider, direction string) {

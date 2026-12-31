@@ -85,7 +85,7 @@ func (tc statusMetricsCase) run(t *testing.T) {
 	if !tc.empty {
 		batch = []securityv1alpha1.ViolationRecord{ackTestViolation(wnp.Name), ackTestViolation(wnp.Name)}
 	}
-	err = syncer.processWorkloadNetworkPolicy(t.Context(), listed, batch)
+	err = syncer.processWorkloadNetworkPolicy(t.Context(), listed, violationBatch{records: batch})
 	if tc.wantErr == "" {
 		require.NoError(t, err)
 	} else {
