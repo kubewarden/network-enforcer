@@ -553,8 +553,8 @@ func run(logger *slog.Logger, conf *config) error {
 	); err != nil {
 		return err
 	}
-
-	if err = setupControllers(ctx, logger, mgr, conf, eventLogger, violationBuffer, instruments); err != nil {
+	err = setupControllers(ctx, logger, mgr, conf, eventLogger, violationBuffer, violationProvider, instruments)
+	if err != nil {
 		return err
 	}
 
@@ -599,6 +599,7 @@ func setupControllers(
 	conf *config,
 	eventLogger otellog.Logger,
 	violationBuffer *ringbuf.Buffer[violation.Observation],
+	violationProvider trace.TracerProvider,
 	instruments *metrics.Instruments,
 ) error {
 	if err := (&controller.WorkloadNetworkPolicyReconciler{
@@ -615,13 +616,9 @@ func setupControllers(
 		return fmt.Errorf("unable to setup WorkloadNetworkPolicyProposal controller: %w", err)
 	}
 
-	conf.wnpStatusSyncConfig.EventLogger = eventLogger
-	conf.wnpStatusSyncConfig.ViolationBuffer = violationBuffer
+	configureWNPStatusSync(conf, eventLogger, violationBuffer, violationProvider, instruments)
 	logger.InfoContext(ctx, "Setting up WorkloadNetworkPolicyStatusSync with",
 		"config", conf.wnpStatusSyncConfig)
-	conf.wnpStatusSyncConfig.MetricsRegisterer = ctrlmetrics.Registry
-	conf.wnpStatusSyncConfig.Provider = types.Provider(conf.provider.name)
-	conf.wnpStatusSyncConfig.Instruments = instruments
 	wnpStatusSync, err := controller.NewWorkloadNetworkPolicyStatusSync(
 		mgr.GetClient(),
 		mgr.GetAPIReader(),
@@ -644,6 +641,21 @@ func setupControllers(
 	// +kubebuilder:scaffold:builder
 
 	return nil
+}
+
+func configureWNPStatusSync(
+	conf *config,
+	eventLogger otellog.Logger,
+	violationBuffer *ringbuf.Buffer[violation.Observation],
+	violationProvider trace.TracerProvider,
+	instruments *metrics.Instruments,
+) {
+	conf.wnpStatusSyncConfig.EventLogger = eventLogger
+	conf.wnpStatusSyncConfig.ViolationBuffer = violationBuffer
+	conf.wnpStatusSyncConfig.MetricsRegisterer = ctrlmetrics.Registry
+	conf.wnpStatusSyncConfig.Provider = types.Provider(conf.provider.name)
+	conf.wnpStatusSyncConfig.Instruments = instruments
+	conf.wnpStatusSyncConfig.ViolationTracerProvider = violationProvider
 }
 
 func registerAgentTLSFlags(flags *flag.FlagSet, conf *agentConfig) {

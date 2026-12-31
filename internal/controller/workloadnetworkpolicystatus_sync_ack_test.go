@@ -163,14 +163,22 @@ func TestAcknowledgedViolationEmitOrderingGuard(t *testing.T) {
 
 	violations := []securityv1alpha1.ViolationRecord{ackTestViolation("ack-policy")}
 
-	err := sync.processWorkloadNetworkPolicy(context.Background(),
-		wnpWithAckAnnotation("ack-policy"), violations)
+	err := sync.processWorkloadNetworkPolicy(
+		context.Background(),
+		wnpWithAckAnnotation("ack-policy"),
+		violationBatch{records: violations},
+	)
+
 	require.Error(t, err, "expected status patch failure")
 	require.Contains(t, err.Error(), "failed to patch WorkloadNetworkPolicy status")
 	require.Equal(t, 0, logger.Count(), "no log when status patch fails")
 
-	err = sync.processWorkloadNetworkPolicy(context.Background(),
-		wnpWithAckAnnotation("ack-policy"), violations)
+	err = sync.processWorkloadNetworkPolicy(
+		context.Background(),
+		wnpWithAckAnnotation("ack-policy"),
+		violationBatch{records: violations},
+	)
+
 	require.NoError(t, err, "expected success on retry")
 	require.Equal(t, 1, logger.Count(), "retry emits exactly one log")
 }
@@ -191,9 +199,14 @@ func TestAcknowledgedViolationEventShape(t *testing.T) {
 	sync := newTestWorkloadNetworkStatusSync(inner)
 	logger := sync.getOtelLogger()
 
-	require.NoError(t, sync.processWorkloadNetworkPolicy(context.Background(),
-		wnpWithAckAnnotation("shape-policy"),
-		[]securityv1alpha1.ViolationRecord{ackTestViolation("shape-policy")}))
+	require.NoError(
+		t,
+		sync.processWorkloadNetworkPolicy(
+			context.Background(),
+			wnpWithAckAnnotation("shape-policy"),
+			violationBatch{records: []securityv1alpha1.ViolationRecord{ackTestViolation("shape-policy")}},
+		),
+	)
 
 	require.Equal(t, 1, logger.Count())
 	require.NotNil(t, logger.captured)
@@ -240,9 +253,14 @@ func TestAcknowledgedViolationEmitNoLoggerIsNoOp(t *testing.T) {
 	// eventLogger intentionally nil → OTLP disabled.
 	sync := newTestWorkloadNetworkStatusSync(inner).withLogger(nil)
 
-	require.NoError(t, sync.processWorkloadNetworkPolicy(context.Background(),
-		wnpWithAckAnnotation("noop-policy"),
-		[]securityv1alpha1.ViolationRecord{ackTestViolation("noop-policy")}))
+	require.NoError(
+		t,
+		sync.processWorkloadNetworkPolicy(
+			context.Background(),
+			wnpWithAckAnnotation("noop-policy"),
+			violationBatch{records: []securityv1alpha1.ViolationRecord{ackTestViolation("noop-policy")}},
+		),
+	)
 
 	// Status still written: the violation moved to acknowledgedViolations.
 	var updated securityv1alpha1.WorkloadNetworkPolicy

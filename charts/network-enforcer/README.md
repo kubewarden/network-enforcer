@@ -74,7 +74,12 @@ client RPC spans), and violation status sync traces to a collector you deploy.
 Each status sync tick creates a root span, with child spans for attempted policy
 status writes. Polls and sync ticks can produce spans even when no events are
 drained. The controller also exports one `violation.deny` span for each violation
-log record. Use `OTEL_TRACES_SAMPLER` on the controller to control trace volume.
+log record. When the controller can correlate an acknowledgement, its
+`violation.acknowledge` span is a child of the deny span that supplied the
+record's timestamp, including for deduplicated violations. Correlation is held
+only in the controller process's memory and cannot be recovered after a restart
+or leader change. Use `OTEL_TRACES_SAMPLER` on the controller to control trace
+volume.
 
 ```sh
 helm repo add kubewarden https://charts.kubewarden.io

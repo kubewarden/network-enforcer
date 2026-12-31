@@ -172,11 +172,11 @@ func (s *CalicoScraper) handleFlow(ctx context.Context, flowResult *pb.FlowResul
 	case processFlowOutcomeViolation:
 		denyCtx, denySpan := violation.StartDenySpan(
 			ctx, s.ViolationTracerProvider, types.ProviderCalico, result.observation)
-		defer denySpan.End()
 		s.Logger.InfoContext(denyCtx, "Received violation", "violation", result.observation)
 		s.Instruments.RecordDeny(denyCtx, types.ProviderCalico, result.observation.Action)
 		violation.EmitOtelLog(denyCtx, s.ViolationOtelLogger, result.observation)
-		if dropped := s.ViolationBuffer.Record(result.observation); dropped {
+		denySpan.End()
+		if dropped := s.ViolationBuffer.Record(violation.WithDenyTrace(ctx, denyCtx, result.observation)); dropped {
 			s.Logger.WarnContext(denyCtx, "Violation buffer is full, dropped the oldest violation")
 		}
 	default:

@@ -42,10 +42,13 @@ const (
 )
 
 const (
-	tracerScope       = "internal/violation"
-	spanNameDeny      = "violation.deny"
-	spanAttrProvider  = "provider"
-	spanAttrDirection = "direction"
+	tracerScope         = "internal/violation"
+	spanNameDeny        = "violation.deny"
+	spanNameAcknowledge = "violation.acknowledge"
+	spanAttrProvider    = "provider"
+	spanAttrDirection   = "direction"
+	spanAttrViolationID = "violation.id"
+	spanAttrReason      = "violation.reason"
 )
 
 // OtelAttributeKeys returns every attribute key of the stable schema above.
@@ -106,6 +109,32 @@ func StartDenySpan(
 		span.SetStatus(codes.Error, "network policy denied the traffic")
 	}
 	return ctx, span
+}
+
+func WithDenyTrace(parentCtx, denyCtx context.Context, observation Observation) Observation {
+	deny := trace.SpanContextFromContext(denyCtx)
+	if !deny.IsValid() || deny.SpanID() == trace.SpanContextFromContext(parentCtx).SpanID() {
+		return observation
+	}
+	if carrier := telemetry.InjectTraceContext(denyCtx); carrier != nil {
+		observation.TraceCarrier = carrier
+	}
+	return observation
+}
+
+func StartAcknowledgementSpan(
+	ctx context.Context,
+	tracerProvider trace.TracerProvider,
+	ack securityv1alpha1.AcknowledgedViolationRecord,
+) (context.Context, trace.Span) {
+	//nolint:spancheck // The caller ends the returned span.
+	return telemetry.TracerFor(tracerProvider, tracerScope).
+		Start(ctx, spanNameAcknowledge, trace.WithAttributes(
+			attribute.Int64(spanAttrViolationID, ack.Violation.ID),
+			attribute.String(spanAttrReason, ack.Reason),
+			attribute.String(otelAttrPolicyNamespace, ack.Violation.DenyingPolicyNamespace),
+			attribute.String(otelAttrPolicyName, ack.Violation.DenyingPolicyName),
+		))
 }
 
 // otelAttributes returns the stable attribute schema for the observation.

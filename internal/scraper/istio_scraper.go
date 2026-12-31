@@ -268,13 +268,13 @@ func (s *IstioScraper) recordPolicyEvent(ctx context.Context, event *agentv1.Eve
 			observation.Source.OwnerName = host
 		}
 	}
-	ctx, span := violation.StartDenySpan(ctx, s.ViolationTracerProvider, types.ProviderIstio, observation)
-	defer span.End()
-	s.Instruments.RecordDeny(ctx, types.ProviderIstio, observation.Action)
-	violation.EmitOtelLog(ctx, s.ViolationOtelLogger, observation)
+	denyCtx, span := violation.StartDenySpan(ctx, s.ViolationTracerProvider, types.ProviderIstio, observation)
+	s.Instruments.RecordDeny(denyCtx, types.ProviderIstio, observation.Action)
+	violation.EmitOtelLog(denyCtx, s.ViolationOtelLogger, observation)
+	span.End()
 	if s.ViolationBuffer != nil {
-		if dropped := s.ViolationBuffer.Record(observation); dropped {
-			s.Logger.WarnContext(ctx, "Violation buffer is full, dropped the oldest violation")
+		if dropped := s.ViolationBuffer.Record(violation.WithDenyTrace(ctx, denyCtx, observation)); dropped {
+			s.Logger.WarnContext(denyCtx, "Violation buffer is full, dropped the oldest violation")
 		}
 	}
 }

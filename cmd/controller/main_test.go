@@ -38,6 +38,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -48,11 +49,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/kubewarden/network-enforcer/internal/certsource"
 	"github.com/kubewarden/network-enforcer/internal/grpcexporter"
+	"github.com/kubewarden/network-enforcer/internal/metrics"
+	"github.com/kubewarden/network-enforcer/internal/ringbuf"
 	"github.com/kubewarden/network-enforcer/internal/scraper"
 	"github.com/kubewarden/network-enforcer/internal/types"
+	"github.com/kubewarden/network-enforcer/internal/violation"
 	agentv1 "github.com/kubewarden/network-enforcer/proto/agent/v1"
 )
 
@@ -65,6 +70,27 @@ type stubManager struct {
 
 func (s stubManager) GetAPIReader() client.Reader {
 	return s.reader
+}
+
+func TestConfigureWNPStatusSync(t *testing.T) {
+	t.Parallel()
+	conf := &config{provider: providerConfig{name: string(types.ProviderCilium)}}
+	conf.wnpStatusSyncConfig.UpdateInterval = time.Second
+	logger := sdklog.NewLoggerProvider().Logger(t.Name())
+	buffer := ringbuf.New[violation.Observation]()
+	provider := sdktrace.NewTracerProvider()
+	instruments := &metrics.Instruments{}
+
+	configureWNPStatusSync(conf, logger, buffer, provider, instruments)
+
+	got := conf.wnpStatusSyncConfig
+	require.Equal(t, time.Second, got.UpdateInterval)
+	require.Same(t, logger, got.EventLogger)
+	require.Same(t, buffer, got.ViolationBuffer)
+	require.Same(t, ctrlmetrics.Registry, got.MetricsRegisterer)
+	require.Equal(t, types.ProviderCilium, got.Provider)
+	require.Same(t, instruments, got.Instruments)
+	require.Same(t, provider, got.ViolationTracerProvider)
 }
 
 func TestNewLoggerKeepsLogrOutput(t *testing.T) {
